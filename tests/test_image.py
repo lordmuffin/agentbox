@@ -119,6 +119,15 @@ class Dockerfile(unittest.TestCase):
         runs = " ".join(a for i, a in self.ins[last:] if i == "RUN")
         self.assertRegex(runs, r"apt-get install[^&]*\bpython3-yaml\b")
 
+    def test_agent_clis_are_pinned_and_smoke_tested(self):
+        # tetherd drives claude, gemini and copilot; each is an exact-version npm install.
+        text = DOCKERFILE.read_text()
+        for arg, pkg in (("GEMINI_CLI_VERSION", "@google/gemini-cli"), ("COPILOT_CLI_VERSION", "@github/copilot")):
+            self.assertRegex(text, rf"ARG {arg}=\d+\.\d+\.\d+\n")
+            self.assertIn(f'"{pkg}@${{{arg}}}"', text)
+        for tool in ("gemini", "copilot"):
+            self.assertIn(f"&& {tool} --version", text)
+
     def test_tests_and_ci_stay_out_of_the_image(self):
         ignore = (ROOT / ".dockerignore").read_text().split()
         for entry in ("tests/", ".forgejo/", ".github/", ".git"):
