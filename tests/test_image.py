@@ -9,8 +9,9 @@ Ported from homelab-gitops tests/tdd/test_agentbox.py when the image moved here.
   pulled by every node.
 - It runs as `agent`, uid/gid 1000, because the PVC mounted at /home/agent is
   owned by that uid (fsGroup 1000).
-- The workflow publishes ghcr.io/lordmuffin/agentbox:v<VERSION> and refuses to
-  overwrite a tag, so VERSION and the StatefulSet's tag move together.
+- The workflows publish ghcr.io/lordmuffin/agentbox:v<VERSION>, copy it to
+  git.apj.dev/lordmuffin/agentbox:v<VERSION> (Forgejo), and refuse to overwrite a tag,
+  so VERSION and the StatefulSet's tag move together.
 """
 import os
 import re
@@ -30,7 +31,9 @@ ENTRYPOINT = ROOT / "entrypoint.sh"
 WORKFLOW = ROOT / ".forgejo/workflows/build.yml"
 TESTS = ROOT / ".forgejo/workflows/test.yml"
 GH_WORKFLOW = ROOT / ".github/workflows/build.yml"
+MIRROR = ROOT / ".forgejo/workflows/mirror.yml"
 IMAGE = "ghcr.io/lordmuffin/agentbox"
+LOCAL_IMAGE = "git.apj.dev/lordmuffin/agentbox"
 SECRET_ID = "forgejo_read_token"
 TOKENISH = re.compile(r"TOKEN|SECRET|PASSWORD|CREDENTIAL|_KEY\b", re.I)
 ADDR = "tcp://buildkitd.buildkit.svc.cluster.local:1234"
@@ -510,6 +513,16 @@ class BuildWorkflow(unittest.TestCase):
                        "--tlsservername buildkitd.buildkit.svc.cluster.local"):
             self.assertIn(needle, self.text)
 
+    def test_pushes_one_build_to_ghcr_and_forgejo(self):
+        self.assertIn(f"LOCAL_IMAGE: {LOCAL_IMAGE}", self.text)
+        self.assertIn('\\"name=$IMAGE:${{ steps.version.outputs.tag }},'
+                      '$LOCAL_IMAGE:${{ steps.version.outputs.tag }}\\"', self.text)
+        self.assertIn('"git.apj.dev":{"auth"', self.text)
+
+    def test_refuses_to_overwrite_a_forgejo_tag(self):
+        self.assertIn("https://git.apj.dev/v2/lordmuffin/agentbox/manifests/", self.text)
+        self.assertIn("already exists on Forgejo", self.text)
+
     def test_buildctl_is_a_release_checked_by_sha256(self):
         m = re.search(r"buildkit-(v[\d.]+)\.linux-amd64\.tar\.gz", self.text)
         self.assertTrue(m)
@@ -554,6 +567,52 @@ class GitHubBuildWorkflow(unittest.TestCase):
         names = [s.get("name", "") for s in self.job["steps"]]
         self.assertLess(names.index("Unit and static tests"), names.index("Build and push"))
         self.assertLess(names.index("Refuse to overwrite an existing tag"), names.index("Build and push"))
+
+
+class MirrorWorkflow(unittest.TestCase):
+    """GitHub can't reach git.apj.dev, so Forgejo copies GitHub's image to its registry."""
+
+    def setUp(self):
+        self.text = MIRROR.read_text()
+        self.wf = yaml.safe_load(self.text)
+        self.on = triggers(self.wf)
+        (self.job,) = self.wf["jobs"].values()
+
+    def test_runs_on_the_pushes_github_builds_and_dispatch(self):
+        gh = triggers(yaml.safe_load(GH_WORKFLOW.read_text()))
+        self.assertIn("workflow_dispatch", self.on)
+        self.assertEqual(self.on["push"]["branches"], gh["push"]["branches"])
+        self.assertEqual(self.on["push"]["paths-ignore"], gh["push"]["paths-ignore"])
+        self.assertNotIn("pull_request", self.on)
+
+    def test_copies_ghcr_v_version_to_forgejo(self):
+        self.assertEqual(self.job["env"], {"SRC": IMAGE, "DST": LOCAL_IMAGE})
+        self.assertIn("tr -d '[:space:]' < VERSION", self.text)
+        # By digest, so a retag on GHCR between the wait and the copy can't slip in.
+        self.assertIn('crane copy "$SRC@$want" "$DST:$tag"', self.text)
+
+    def test_never_overwrites_a_different_forgejo_tag(self):
+        step = next(s for s in self.job["steps"] if s.get("name") == "Copy to Forgejo")
+        run = step["run"]
+        self.assertLess(run.index('crane digest "$DST:$tag"'), run.index("crane copy"))
+        self.assertIn("Not overwriting it", run)
+
+    def test_crane_is_a_release_checked_by_sha256(self):
+        m = re.search(r"releases/download/(v[\d.]+)/go-containerregistry_Linux_x86_64\.tar\.gz",
+                      self.text)
+        self.assertTrue(m)
+        self.assertRegex(self.text, r"[0-9a-f]{64}  go-containerregistry_Linux_x86_64\.tar\.gz")
+
+    def test_secret_names_forgejo_accepts(self):
+        names = re.findall(r"secrets\.([A-Za-z0-9_]+)", self.text)
+        self.assertEqual(sorted(set(names)), ["GHCR_TOKEN", "PACKAGE_TOKEN"])
+        for name in names:
+            self.assertNotRegex(name, r"^(FORGEJO|GITEA|GITHUB)_", name)
+
+    def test_credentials_are_removed(self):
+        last = self.job["steps"][-1]
+        self.assertEqual(last.get("if"), "always()")
+        self.assertIn("docker/config.json", last["run"])
 
 
 class SourceClone(unittest.TestCase):

@@ -1,0 +1,106 @@
+name: Mirror agentbox image to Forgejo
+
+# Copies ghcr.io/lordmuffin/agentbox:v<VERSION> to git.apj.dev/lordmuffin/agentbox:v<VERSION>
+# (Forgejo's container registry), so the image is also hosted on the LAN.
+#
+# GitHub builds the image on a push to main (.github/workflows/build.yml), but a GitHub
+# runner can't reach git.apj.dev (a LAN address), so it can't push here itself. This
+# workflow runs on the same pushes, waits for that tag to appear on GHCR, and copies it
+# with crane. The copy keeps the manifest byte for byte, so both registries serve the same
+# digest. A tag already on Forgejo with that digest is left alone; one with a different
+# digest fails the job instead of being overwritten.
+#
+# The dispatch-only .forgejo/workflows/build.yml pushes to both registries itself.
+on:
+  push:
+    branches: [main]
+    # The same paths as .github/workflows/build.yml, so this runs whenever GitHub builds.
+    paths-ignore:
+      - "tests/**"
+      - "**.md"
+      - ".forgejo/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-agentbox
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    name: Copy the GHCR image to Forgejo
+    runs-on: ubuntu-latest
+    # The wait below is 60 minutes; this leaves room for the copy.
+    timeout-minutes: 80
+    env:
+      SRC: ghcr.io/lordmuffin/agentbox
+      DST: git.apj.dev/lordmuffin/agentbox
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read version
+        id: version
+        run: echo "tag=v$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up crane
+        env:
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          PACKAGE_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
+        run: |
+          curl -fsSLO https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz
+          echo "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  go-containerregistry_Linux_x86_64.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/docker"
+          tar -xzf go-containerregistry_Linux_x86_64.tar.gz -C "$RUNNER_TEMP/bin" crane
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          for v in GHCR_TOKEN PACKAGE_TOKEN; do
+            [ -n "${!v}" ] || { echo "::error::Actions secret $v is not set"; exit 1; }
+          done
+          ( umask 077
+            ghcr=$(printf 'lordmuffin:%s' "$GHCR_TOKEN" | base64 -w0)
+            fj=$(printf 'lordmuffin:%s' "$PACKAGE_TOKEN" | base64 -w0)
+            printf '{"auths":{"ghcr.io":{"auth":"%s"},"git.apj.dev":{"auth":"%s"}}}\n' "$ghcr" "$fj" \
+              > "$RUNNER_TEMP/docker/config.json" )
+
+      - name: Wait for the GHCR tag
+        id: src
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker
+        run: |
+          ref="$SRC:${{ steps.version.outputs.tag }}"
+          for i in $(seq 1 120); do
+            if digest=$(crane digest "$ref" 2>"$RUNNER_TEMP/err"); then
+              echo "digest=$digest" >> "$GITHUB_OUTPUT"
+              echo "$ref is $digest"
+              exit 0
+            fi
+            sleep 30
+          done
+          cat "$RUNNER_TEMP/err"
+          echo "::error::$ref did not appear on GHCR within 60 minutes. Check the GitHub build, then dispatch this workflow."
+          exit 1
+
+      - name: Copy to Forgejo
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker
+        run: |
+          tag=${{ steps.version.outputs.tag }}
+          want=${{ steps.src.outputs.digest }}
+          if have=$(crane digest "$DST:$tag" 2>/dev/null); then
+            if [ "$have" = "$want" ]; then
+              echo "$DST:$tag is already $want" | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::$DST:$tag already exists as $have, but GHCR has $want. Not overwriting it."
+            exit 1
+          fi
+          crane copy "$SRC@$want" "$DST:$tag"
+          got=$(crane digest "$DST:$tag")
+          [ "$got" = "$want" ] || { echo "::error::copied $want but Forgejo reports $got"; exit 1; }
+          echo "Mirrored \`$DST:$tag@$got\`" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove registry credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/docker/config.json"

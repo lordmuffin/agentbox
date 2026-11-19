@@ -3,10 +3,14 @@
 The container image behind the `agentbox` StatefulSet on k3s2: herdr, herd, Claude Code,
 Gemini CLI, Copilot CLI and tetherd in one image, plus the entrypoint that resumes herd plans after a restart.
 
-- Image: `ghcr.io/lordmuffin/agentbox:v<VERSION>`, linux/amd64 only.
-- Built by `.forgejo/workflows/build.yml` on the in-cluster buildkitd. A push to `main`
-  that changes the image builds it, and so does a dispatch. The workflow refuses to
-  overwrite a tag that already exists.
+- Image: `ghcr.io/lordmuffin/agentbox:v<VERSION>`, linux/amd64 only. The same digest is
+  also on Forgejo's registry as `git.apj.dev/lordmuffin/agentbox:v<VERSION>`.
+- A push to `main` that changes the image builds it on GitHub (`.github/workflows/build.yml`,
+  from the GitHub mirror) and pushes it to GHCR. GitHub can't reach git.apj.dev, so
+  `.forgejo/workflows/mirror.yml` runs on the same pushes, waits for the tag on GHCR and
+  copies it to Forgejo with `crane`. `.forgejo/workflows/build.yml` is a dispatch-only
+  fallback that builds on the in-cluster buildkitd and pushes to both. None of them
+  overwrites a tag that already exists.
 - The workload, its secrets and the operator doc live in lordmuffin/homelab-gitops:
   `apps/services/agentbox/` and `docs/agentbox.md`.
 
@@ -71,7 +75,9 @@ undone by moving the backup back with the server still down.
 
 1. Change the pin and its sha256 in the `Dockerfile`, or change the scripts.
 2. Bump `VERSION` in the same commit. A change to the scripts alone needs a bump too.
-3. Merge to `main` and wait for the build to push `v<VERSION>`.
+3. Merge to `main` and wait for the build to push `v<VERSION>` to GHCR and the mirror
+   to copy it to Forgejo. If the mirror timed out (a slow or failed GitHub build),
+   dispatch `mirror.yml` once GHCR has the tag.
 4. Only then bump the StatefulSet's image tag in homelab-gitops. A pin ahead of its
    image leaves `agentbox-0` in `ImagePullBackOff`.
 
@@ -88,5 +94,6 @@ undone by moving the backup back with the server still down.
 | Secret | Source |
 |---|---|
 | `BUILDKIT_CA`, `BUILDKIT_CERT`, `BUILDKIT_KEY` | k3s2 Secret `buildkit/buildkit-client-tls` (homelab-gitops `docs/buildkit.md` §Clients). Refresh after cert-manager renews it, next on 2027-09-26. |
-| `GHCR_TOKEN` | `op://HomeLab/GHCR push token/token` |
+| `GHCR_TOKEN` | `op://HomeLab/GHCR push token/token`. The mirror uses it to pull from GHCR. |
+| `PACKAGE_TOKEN` | `op://HomeLab/Forgejo package push token/token`: a Forgejo access token for `lordmuffin`, scope `write:package`. Used by `build.yml` and `mirror.yml` to push to `git.apj.dev/lordmuffin/agentbox`. |
 | `SOURCE_READ_TOKEN` | `op://HomeLab/agentbox build read token/token`: Forgejo user `agentbox-build`, Read on lordmuffin/tether and lordmuffin/herd, scope `read:repository`. Forgejo refuses secret names that start with `FORGEJO_`. |

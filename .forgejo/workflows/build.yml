@@ -1,10 +1,11 @@
 name: Build agentbox image
 
 # Builds this repo (herdr + herd + Claude Code + tetherd in one image, homelab-gitops
-# docs/agentbox.md §Image) and publishes ghcr.io/lordmuffin/agentbox:v<VERSION>. The
-# StatefulSet in homelab-gitops pins that tag. This workflow refuses to overwrite a
-# tag that already exists, so a change that forgets to bump VERSION fails here
-# instead of silently replacing a running image.
+# docs/agentbox.md §Image) and publishes ghcr.io/lordmuffin/agentbox:v<VERSION> and
+# git.apj.dev/lordmuffin/agentbox:v<VERSION> (Forgejo's registry) from one build, so both
+# carry the same digest. The StatefulSet in homelab-gitops pins that tag. This workflow
+# refuses to overwrite a tag that already exists on either registry, so a change that
+# forgets to bump VERSION fails here instead of silently replacing a running image.
 #
 # Forgejo only. The image clones the private lordmuffin/tether and lordmuffin/herd
 # from git.apj.dev, which resolves even in public DNS to a LAN address
@@ -14,7 +15,8 @@ name: Build agentbox image
 
 # Dispatch only since v0.3.0: GitHub builds the image on a push to main
 # (.github/workflows/build.yml, from the GitHub mirror). This stays as a manual
-# fallback, and never runs on a push, so the two never race for one tag.
+# fallback, and never runs on a push, so the two never race for one tag. On a push,
+# .forgejo/workflows/mirror.yml copies GitHub's image to Forgejo instead.
 on:
   workflow_dispatch:
 
@@ -35,6 +37,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       IMAGE: ghcr.io/lordmuffin/agentbox
+      LOCAL_IMAGE: git.apj.dev/lordmuffin/agentbox
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -59,6 +62,7 @@ jobs:
           BUILDKIT_CERT: ${{ secrets.BUILDKIT_CERT }}
           BUILDKIT_KEY: ${{ secrets.BUILDKIT_KEY }}
           GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          PACKAGE_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
           SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
         run: |
           # Same version as homelab-gitops apps/services/buildkit/deployment.yaml.
@@ -68,7 +72,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/tls" "$RUNNER_TEMP/docker"
           tar -xzf buildkit-v0.33.1.linux-amd64.tar.gz -C "$RUNNER_TEMP" bin/buildctl
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-          for v in BUILDKIT_CA BUILDKIT_CERT BUILDKIT_KEY GHCR_TOKEN SOURCE_READ_TOKEN; do
+          for v in BUILDKIT_CA BUILDKIT_CERT BUILDKIT_KEY GHCR_TOKEN PACKAGE_TOKEN SOURCE_READ_TOKEN; do
             [ -n "${!v}" ] || { echo "::error::Actions secret $v is not set"; exit 1; }
           done
           ( umask 077
@@ -80,12 +84,15 @@ jobs:
             printf '%s' "$SOURCE_READ_TOKEN" > "$RUNNER_TEMP/forgejo-read-token"
             # buildctl reads registry credentials client side and hands them to
             # buildkitd per session.
-            auth=$(printf 'lordmuffin:%s' "$GHCR_TOKEN" | base64 -w0)
-            printf '{"auths":{"ghcr.io":{"auth":"%s"}}}\n' "$auth" > "$RUNNER_TEMP/docker/config.json" )
+            ghcr=$(printf 'lordmuffin:%s' "$GHCR_TOKEN" | base64 -w0)
+            fj=$(printf 'lordmuffin:%s' "$PACKAGE_TOKEN" | base64 -w0)
+            printf '{"auths":{"ghcr.io":{"auth":"%s"},"git.apj.dev":{"auth":"%s"}}}\n' "$ghcr" "$fj" \
+              > "$RUNNER_TEMP/docker/config.json" )
 
       - name: Refuse to overwrite an existing tag
         env:
           GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          PACKAGE_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
         run: |
           token=$(curl -fsS -u "lordmuffin:$GHCR_TOKEN" \
             "https://ghcr.io/token?scope=repository:lordmuffin/agentbox:pull" | jq -r .token)
@@ -96,6 +103,16 @@ jobs:
             404) ;;
             200) echo "::error::agentbox:${{ steps.version.outputs.tag }} already exists. Bump VERSION, then the StatefulSet's image tag in homelab-gitops."; exit 1 ;;
             *) echo "::error::GHCR answered $code for agentbox:${{ steps.version.outputs.tag }}"; exit 1 ;;
+          esac
+          # Forgejo hands out a registry bearer token for basic auth at /v2/token.
+          token=$(curl -fsS -u "lordmuffin:$PACKAGE_TOKEN" "https://git.apj.dev/v2/token" | jq -r .token)
+          code=$(curl -s -o /dev/null -w '%{http_code}' -I -H "Authorization: Bearer $token" \
+            -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json" \
+            "https://git.apj.dev/v2/lordmuffin/agentbox/manifests/${{ steps.version.outputs.tag }}")
+          case "$code" in
+            404) ;;
+            200) echo "::error::$LOCAL_IMAGE:${{ steps.version.outputs.tag }} already exists on Forgejo. Bump VERSION."; exit 1 ;;
+            *) echo "::error::Forgejo answered $code for agentbox:${{ steps.version.outputs.tag }}"; exit 1 ;;
           esac
 
       - name: Build and push
@@ -122,10 +139,12 @@ jobs:
             --opt platform=linux/amd64 \
             --opt label:org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }} \
             --opt label:org.opencontainers.image.revision=${{ github.sha }} \
-            --output "type=image,name=$IMAGE:${{ steps.version.outputs.tag }},push=true" \
+            --output "type=image,\"name=$IMAGE:${{ steps.version.outputs.tag }},$LOCAL_IMAGE:${{ steps.version.outputs.tag }}\",push=true" \
             --metadata-file "$RUNNER_TEMP/metadata.json"
           digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/metadata.json")
-          echo "Pushed \`$IMAGE:${{ steps.version.outputs.tag }}@$digest\`" | tee -a "$GITHUB_STEP_SUMMARY"
+          for i in "$IMAGE" "$LOCAL_IMAGE"; do
+            echo "Pushed \`$i:${{ steps.version.outputs.tag }}@$digest\`" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
 
       - name: Remove the read token and registry credentials
         if: always()
