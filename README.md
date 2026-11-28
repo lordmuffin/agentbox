@@ -157,6 +157,23 @@ cap -- the server has to be down, because herdr would otherwise overwrite the re
 backs `session.json` up beside itself as `session.json.<stamp>.bak`, so a prune can be
 undone by moving the backup back with the server still down.
 
+### Resume by hand
+
+After herdr is up, the entrypoint resumes in-progress herd plans, newest first, under the
+same `$AGENTBOX_MAX_LIVE_AGENTS` cap as the prune: an agent herdr already restored
+counts toward it, and once that many plan agents are running it starts no more. Without
+the cap, every in-progress plan got a fresh agent, the ones prune had just stripped
+included, and a box with 17 running plans was OOM-killed at 14Gi on every start. Each plan
+past the cap logs `agentbox: resume deferred <branch>` and keeps its state. To pick one up
+once there is room, in the pod:
+
+    herdr agent start <agent> --kind claude --pane <a pane in its worktree> -- --continue
+    cd <source checkout> && herd plan -R <branch>
+
+`<agent>` is the name the `resume` line logs. Each plan has one `herd <agent>` tab in the
+`agentbox` workspace, reused on every start. Images up to 0.3.63 opened a new one each
+time, and the entrypoint closes those duplicates, keeping the newest.
+
 ## LifeOS
 
 LifeOS lives on the PVC (`~/.claude`, with its USER tree at `~/.config/LIFEOS/USER`) and is
@@ -216,7 +233,9 @@ first.
     python3 -m unittest discover -s tests -t .
 
 `tests/test_resume.py` covers which herd plans the entrypoint resumes,
-`tests/test_prune_sessions.py` which restored agent bindings survive a prune, and
+`tests/test_resume_shell.py` the entrypoint's resume step against a fake herdr (the cap
+and the herd tabs; needs `jq`), `tests/test_prune_sessions.py` which restored agent
+bindings survive a prune, and
 `tests/test_image.py` holds the Dockerfile, entrypoint and workflow to their rules.
 
 ## Actions secrets

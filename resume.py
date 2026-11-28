@@ -3,11 +3,13 @@
 
 Stdlib only: the image runs it as a plain script, without this repo's venv.
 
-    resume.py scan [--root DIR] [--args-dir DIR] [--resume-only]
+    resume.py scan [--root DIR] [--args-dir DIR] [--resume-only] [--newest-first]
         One JSON object per line, one per <root>/*/.herd/run/state or
-        <root>/*/*/.herd/run/state, sorted by worktree path. "action" is
-        "resume", "skip" or "error", with a "reason" for the last two.
-        entrypoint.sh acts on the "resume" lines and logs the rest.
+        <root>/*/*/.herd/run/state, sorted by worktree path, or with
+        --newest-first by the state file's mtime, newest first (the order
+        prune_sessions.py keeps live bindings in). "action" is "resume", "skip"
+        or "error", with a "reason" for the last two. entrypoint.sh acts on the
+        "resume" lines and logs the rest.
 
     resume.py record-args [--args-dir DIR] -- <herd plan argv>
         Run by agentbox-plan before it execs `herd plan`. Saves the agent args
@@ -163,8 +165,9 @@ def decide(state_path, args_dir) -> dict:
     """What to do with one plan, as a dict entrypoint.sh reads from JSON."""
     state_path = Path(state_path)
     wt = state_path.parent.parent.parent
-    plan: dict = {"action": "error", "reason": "", "worktree": str(wt)}
+    plan: dict = {"action": "error", "reason": "", "worktree": str(wt), "state_mtime": 0.0}
     try:
+        plan["state_mtime"] = state_path.stat().st_mtime
         state = parse_state(state_path.read_text())
     except FileNotFoundError:
         plan["reason"] = f"no state file at {state_path}"
@@ -204,8 +207,11 @@ def find_state_files(root) -> list:
     return sorted(found)
 
 
-def scan(root, args_dir, resume_only: bool = False) -> list:
+def scan(root, args_dir, resume_only: bool = False, newest_first: bool = False) -> list:
     plans = [decide(p, args_dir) for p in find_state_files(root)]
+    if newest_first:
+        # Stable, so plans written in the same second stay in path order.
+        plans.sort(key=lambda p: -p["state_mtime"])
     return [p for p in plans if p["action"] == "resume"] if resume_only else plans
 
 
@@ -279,13 +285,15 @@ def main(argv=None, environ: Optional[Mapping[str, str]] = None) -> int:
     s.add_argument("--root", default=env.get("AGENTBOX_WT_ROOT", DEFAULT_ROOT))
     s.add_argument("--args-dir", default=env.get("AGENTBOX_PLAN_ARGS_DIR", DEFAULT_ARGS_DIR))
     s.add_argument("--resume-only", action="store_true", help="print only the plans to resume")
+    s.add_argument("--newest-first", action="store_true",
+                   help="order by the state file's mtime, newest first, not by path")
     r = sub.add_parser("record-args", help="save the agent args of a `herd plan` argv")
     r.add_argument("--args-dir", default=env.get("AGENTBOX_PLAN_ARGS_DIR", DEFAULT_ARGS_DIR))
     r.add_argument("plan_argv", nargs=argparse.REMAINDER)
     a = p.parse_args(argv)
 
     if a.cmd == "scan":
-        for plan in scan(a.root, a.args_dir, a.resume_only):
+        for plan in scan(a.root, a.args_dir, a.resume_only, a.newest_first):
             print(json.dumps(plan, sort_keys=True))
         return 0
     plan_argv = a.plan_argv[1:] if a.plan_argv[:1] == ["--"] else a.plan_argv
