@@ -761,7 +761,7 @@ class SshdImage(unittest.TestCase):
         self.assertIn('umask 077 && mkdir -p "$AGENTBOX_SSHD_DIR"', self.entry)
 
     def test_every_sshd_log_line_is_prefixed(self):
-        body = self.entry.split("# --- 2b. sshd", 1)[1].split("# --- 4. resume", 1)[0]
+        body = self.entry.split("# --- 2b. sshd", 1)[1].split("# --- 2c. lifeos", 1)[0]
         msgs = re.findall(r'\blog "([^"]*)"', body)
         self.assertTrue(msgs)
         for m in msgs:
@@ -897,6 +897,201 @@ class TestWorkflow(unittest.TestCase):
         self.assertIn("push", on)
         self.assertIn("pull_request", on)
         self.assertNotIn("${{ secrets.", text)
+
+
+# --- LifeOS core services (README §LifeOS) ------------------------------------------------
+LIFEOS_SERVICES = ROOT / "lifeos-services.sh"
+LIFEOS_CMD = ROOT / "lifeos"
+
+
+class LifeosCommand(unittest.TestCase):
+    """The `lifeos` wrapper, against a fake bun that prints its argv."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        fake = self.bin / "bun"
+        fake.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        fake.chmod(0o755)
+        self.root = self.tmp / ".claude"
+
+    def run_cmd(self, *args, path=None):
+        env = {"HOME": str(self.tmp), "PATH": path or f"{self.bin}:/usr/bin:/bin"}
+        return subprocess.run([str(LIFEOS_CMD), *args], env=env, capture_output=True, text=True, timeout=30)
+
+    def install(self):
+        (self.root / "LIFEOS/TOOLS").mkdir(parents=True)
+        (self.root / "LIFEOS/TOOLS/lifeos.ts").write_text("")
+        (self.root / "LIFEOS/LIFEOS_SYSTEM_PROMPT.md").write_text("")
+
+    def test_not_installed_says_how_to_install(self):
+        p = self.run_cmd()
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("LifeOS is not installed", p.stderr)
+        self.assertIn("/LifeOS setup", p.stderr)
+
+    def test_runs_the_launcher_with_the_system_prompt_and_passes_args(self):
+        self.install()
+        p = self.run_cmd("--local", "-r")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.splitlines(), [
+            str(self.root / "LIFEOS/TOOLS/lifeos.ts"), "-s",
+            str(self.root / "LIFEOS/LIFEOS_SYSTEM_PROMPT.md"), "--local", "-r"])
+
+    def test_no_bun_is_a_clear_error(self):
+        self.install()
+        self.assertIsNone(shutil.which("bun", path="/usr/bin:/bin"))  # bun lives in /usr/local/bin
+        p = self.run_cmd(path="/usr/bin:/bin")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("bun is not on PATH", p.stderr)
+
+
+class LifeosHomeBun(unittest.TestCase):
+    """entrypoint.sh's lifeos_home_bun, against a fake image bun."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.bin = self.tmp / "image-bin"
+        self.bin.mkdir()
+        (self.bin / "bun").write_text("#!/bin/sh\n")
+        (self.bin / "bun").chmod(0o755)
+        self.home_bun = self.tmp / ".bun/bin/bun"
+
+    def run_fn(self):
+        env = {**os.environ, "HOME": str(self.tmp), "PATH": f"{self.bin}:/usr/bin:/bin"}
+        return subprocess.run(["bash", "-c", 'source "$1" && lifeos_home_bun', "bash", str(ENTRYPOINT)],
+                              env=env, capture_output=True, text=True, timeout=30)
+
+    def test_links_the_image_bun_on_a_fresh_volume(self):
+        p = self.run_fn()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(os.readlink(self.home_bun), str(self.bin / "bun"))
+        self.assertIn("agentbox: lifeos: linked", p.stdout)
+
+    def test_keeps_a_bun_the_volume_already_has(self):
+        self.home_bun.parent.mkdir(parents=True)
+        self.home_bun.write_text("mine")
+        p = self.run_fn()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse(self.home_bun.is_symlink())
+        self.assertEqual(self.home_bun.read_text(), "mine")
+        self.assertEqual(p.stdout, "")
+
+
+class LifeosImage(unittest.TestCase):
+    def test_bun_is_pinned_and_checked_by_sha256(self):
+        text = DOCKERFILE.read_text()
+        self.assertRegex(text, r"ARG BUN_VERSION=\d+\.\d+\.\d+\n")
+        self.assertRegex(text, r"ARG BUN_SHA256=[0-9a-f]{64}\n")
+        self.assertIn('releases/download/bun-v${BUN_VERSION}/bun-linux-x64.zip', text)
+        self.assertRegex(text, r'echo "\$\{BUN_SHA256\}  bun\.zip" \| sha256sum -c -')
+        self.assertIn("bun --version", text)
+
+    def test_scripts_ship_in_the_image(self):
+        docker = DOCKERFILE.read_text()
+        self.assertRegex(docker, r"COPY --chmod=0755 lifeos-services\.sh lifeos /opt/agentbox/")
+        # On PATH for every shell, login shells included: no dotfile on the PVC is needed.
+        self.assertIn("ln -s /opt/agentbox/lifeos /usr/local/bin/lifeos", docker)
+        self.assertTrue(os.access(LIFEOS_CMD, os.X_OK))
+        self.assertTrue(os.access(LIFEOS_SERVICES, os.X_OK))
+
+    def test_doctor_tools_are_installed_and_checked(self):
+        text = DOCKERFILE.read_text()
+        apt = text.split("--no-install-recommends \\\n      bash ", 1)[1].split("\\\n && rm -f /etc/ssh", 1)[0]
+        for pkg, check in (("ffmpeg", "ffmpeg -version"), ("gh", "gh --version"),
+                           ("imagemagick", "magick -version"), ("yt-dlp", "yt-dlp --version")):
+            self.assertRegex(apt, rf"(^|\s){re.escape(pkg)}(\s|$)", pkg)
+            self.assertIn(check, text)
+
+    def test_entrypoint_starts_it_and_stops_it_on_shutdown(self):
+        entry = ENTRYPOINT.read_text()
+        self.assertIn("AGENTBOX_LIFEOS=${AGENTBOX_LIFEOS:-on}", entry)
+        self.assertIn("  start_lifeos\n", entry.split("main() {", 1)[1])
+        self.assertIn('exec "$AGENTBOX_LIB/lifeos-services.sh"', entry)
+        stop = entry.split("shutdown() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn('kill -TERM "$lifeos_pid"', stop)
+        self.assertIn("$lifeos_pid", stop.split("for p in ", 1)[1].split(";", 1)[0])
+
+    def test_every_lifeos_log_line_is_prefixed(self):
+        entry = ENTRYPOINT.read_text()
+        body = entry.split("# --- 2c. lifeos", 1)[1].split("# --- 4. resume", 1)[0]
+        msgs = re.findall(r'\blog "([^"]*)"', body)
+        self.assertTrue(msgs)
+        for m in msgs:
+            self.assertTrue(m.startswith("lifeos"), m)
+        self.assertIn("printf 'agentbox: lifeos %s\\n'", LIFEOS_SERVICES.read_text())
+
+    def test_pulse_stays_on_loopback(self):
+        # Pulse binds 0.0.0.0 only under LIFEOS_PULSE_BIND_ALL; nothing here may set it.
+        for f in (ENTRYPOINT, LIFEOS_SERVICES, DOCKERFILE):
+            self.assertNotIn("LIFEOS_PULSE_BIND_ALL", f.read_text(), f.name)
+
+
+class LifeosServices(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.state = self.tmp / "state"
+        self.state.mkdir()
+        self.root = self.tmp / "LIFEOS"
+        (self.root / "USER/CONDUIT").mkdir(parents=True)
+
+    def sh(self, script, **env):
+        e = {**os.environ, "HOME": str(self.tmp), "LIFEOS_ROOT": str(self.root),
+             "LIFEOS_STATE_DIR": str(self.state), "LIFEOS_BUN": "/bin/true", **env}
+        return subprocess.run(["bash", "-c", f'source "$1"; {script}', "bash", str(LIFEOS_SERVICES)],
+                              env=e, capture_output=True, text=True, timeout=30)
+
+    def stamp(self, job, epoch):
+        (self.state / f"{job}.last").write_text(f"{epoch}\n")
+
+    def test_not_installed_exits_cleanly_and_says_so(self):
+        p = self.sh("main")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("agentbox: lifeos not installed", p.stdout)
+
+    def test_conduit_interval_comes_from_its_config(self):
+        self.assertEqual(self.sh("conduit_interval").stdout, "120")
+        (self.root / "USER/CONDUIT/config.json").write_text('{"pollIntervalSec": 300}')
+        self.assertEqual(self.sh("conduit_interval").stdout, "300")
+        for bad in ('{"pollIntervalSec": 0}', '{"pollIntervalSec": "120"}', "not json"):
+            (self.root / "USER/CONDUIT/config.json").write_text(bad)
+            self.assertEqual(self.sh("conduit_interval").stdout, "120", bad)
+
+    def test_due_every(self):
+        self.assertEqual(self.sh("due_every conduit 120 1000").returncode, 0)  # never run
+        self.stamp("conduit", 1000)
+        self.assertNotEqual(self.sh("due_every conduit 120 1119").returncode, 0)
+        self.assertEqual(self.sh("due_every conduit 120 1120").returncode, 0)
+
+    def test_due_daily_runs_once_after_the_slot(self):
+        script = 'slot=$(date -d "today 03:00" +%s); due_daily deriver 03:00 "$((slot + {}))"'
+        self.assertNotEqual(self.sh(script.format(-60)).returncode, 0)  # before the slot
+        self.assertEqual(self.sh(script.format(60)).returncode, 0)  # after it, never run
+        p = self.sh('slot=$(date -d "today 03:00" +%s); echo "$((slot + 30))" >"$LIFEOS_STATE_DIR/deriver.last"; '
+                    'due_daily deriver 03:00 "$((slot + 60))"')
+        self.assertNotEqual(p.returncode, 0)  # already ran after today's slot
+        p = self.sh('slot=$(date -d "today 03:00" +%s); echo "$((slot - 86400))" >"$LIFEOS_STATE_DIR/deriver.last"; '
+                    'due_daily deriver 03:00 "$((slot + 60))"')
+        self.assertEqual(p.returncode, 0)  # last ran yesterday
+
+    def test_run_job_stamps_logs_and_does_not_overlap(self):
+        out = self.tmp / "logs/job.log"
+        p = self.sh(f'run_job demo "$HOME" "{out}" sh -c "echo ran; sleep 1"; '
+                    f'run_job demo "$HOME" "{out}" sh -c "echo second"; wait')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue((self.state / "demo.last").read_text().strip().isdigit())
+        log = out.read_text()
+        self.assertIn("ran", log)
+        self.assertIn("demo still running, skipped", log)
+        self.assertNotIn("second", log)
+
+    def test_a_failing_job_is_reported(self):
+        p = self.sh(f'run_job demo "$HOME" "{self.tmp}/j.log" sh -c "exit 3"; wait')
+        self.assertIn("agentbox: lifeos demo exited 3", p.stdout)
 
 
 if __name__ == "__main__":

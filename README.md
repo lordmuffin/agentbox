@@ -157,6 +157,52 @@ cap -- the server has to be down, because herdr would otherwise overwrite the re
 backs `session.json` up beside itself as `session.json.<stamp>.bak`, so a prune can be
 undone by moving the backup back with the server still down.
 
+## LifeOS
+
+LifeOS lives on the PVC (`~/.claude`, with its USER tree at `~/.config/LIFEOS/USER`) and is
+installed by running `/LifeOS setup` in Claude Code in the pod. The image provides only what
+the PVC can't: bun (`BUN_VERSION`, sha256-checked, `/usr/local/bin/bun`), the `lifeos`
+command and `lifeos-services.sh`.
+
+`lifeos` (`/usr/local/bin/lifeos`) launches Claude with LifeOS's system prompt, which plain
+`claude` doesn't load; every argument goes to LifeOS's launcher (`lifeos --local`,
+`lifeos -r`). It is a command rather than the shell alias setup offers, because the PVC has
+no `~/.profile`: an alias in `~/.bashrc` never reaches the login shells sshd, herdr and
+Tether start, and neither did `~/.bun/bin` on PATH. Decline the alias step in setup. On
+every start the entrypoint also links `~/.bun/bin/bun` to the image's bun when the volume
+has none, because LifeOS's Pulse scripts and hook resolver call bun by that path.
+
+LifeOS normally runs its core background services as systemd `--user` units, which a pod
+with the entrypoint as PID 1 can't run. So setup here declines them by label (they are
+recorded in `~/.claude/LIFEOS/USER/CONFIG/services.json`, so Doctor doesn't report them as
+missing) and the entrypoint runs `lifeos-services.sh` instead, once it finds
+`~/.claude/LIFEOS/PULSE/pulse.ts`:
+
+- **Pulse**, supervised and restarted 30 s after it exits, on `127.0.0.1:31337` only. Reach
+  it through the Tether Browser pane, an `ssh -L 31337:127.0.0.1:31337` over the herdr sshd,
+  or `kubectl port-forward`. Nothing here sets `LIFEOS_PULSE_BIND_ALL`.
+- **Conduit** (every `pollIntervalSec`, 120 s), its **insight builder** (hourly), the
+  **deriver** (daily 03:00 pod time) and **model sync** (daily 05:10), with the commands
+  and cadence of the shipped unit files. Each runs under its own `flock`; its last start is
+  stamped in `~/.local/state/agentbox/lifeos/`, so a restart doesn't rerun a daily job.
+  A daily job whose slot passed while the pod was down runs on the next tick.
+- Not run: the Pulse menu-bar app (macOS only).
+
+The insight builder, the deriver and model sync's carrier probe make model calls on the
+pod's Claude login. Pulse adds one resident bun process (roughly 100-200 MB) to the pod's
+memory. `AGENTBOX_LIFEOS=off` turns all of this off; `LIFEOS_PULSE=off` and
+`LIFEOS_JOBS=off` turn off one half. Every line is `agentbox: lifeos ...`; Pulse's own
+logs are in `~/.claude/LIFEOS/PULSE/logs/`.
+
+Two things don't follow from the image alone. Sessions launched as plain `claude` (herd
+plans, Tether) get `CLAUDE.md` but not LifeOS's system prompt; that loads only through
+`lifeos`. And Conduit's app-focus source needs macOS, so in the pod its useful source is git commits
+from the worktrees under `~/git/wt`, set in `~/.config/LIFEOS/USER/CONDUIT/config.json`.
+
+`PULSE/Desktop` (the Electron app) can't build `node-pty` here (no compiler) and isn't used;
+setup needs its packages installed with `bun install --ignore-scripts` in that directory
+first.
+
 ## Bumping
 
 1. Change the pin and its sha256 in the `Dockerfile`, or change the scripts.

@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# lifeos: launch Claude Code with LifeOS's system prompt (README §LifeOS).
+# Installed as /usr/local/bin/lifeos, so it works in every shell the pod starts (login
+# shells from sshd, herdr and Tether panes, scripts) with nothing in a dotfile: the
+# PVC has no ~/.profile, and an alias in ~/.bashrc only reaches non-login shells.
+#
+# Plain `claude` loads CLAUDE.md but not LIFEOS_SYSTEM_PROMPT.md; this is the command
+# `/LifeOS setup` would otherwise wire as a shell alias. Every argument goes to the
+# launcher (`lifeos --local`, `lifeos -r`, `lifeos -- <claude flags>`; `lifeos --help`).
+#
+#   LIFEOS_CLAUDE_DIR  the config root LifeOS is installed in ($CLAUDE_CONFIG_DIR, else ~/.claude)
+set -euo pipefail
+
+root=${LIFEOS_CLAUDE_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}
+launcher=$root/LIFEOS/TOOLS/lifeos.ts
+prompt=$root/LIFEOS/LIFEOS_SYSTEM_PROMPT.md
+
+if [[ ! -f $launcher || ! -f $prompt ]]; then
+  printf 'lifeos: LifeOS is not installed in %s (missing %s).\n' "$root" \
+    "$([[ -f $launcher ]] && printf '%s' "$prompt" || printf '%s' "$launcher")" >&2
+  printf 'lifeos: run `claude`, then `/LifeOS setup`.\n' >&2
+  exit 1
+fi
+if ! command -v bun >/dev/null 2>&1; then
+  printf 'lifeos: bun is not on PATH (%s); the image ships it as /usr/local/bin/bun.\n' "$PATH" >&2
+  exit 1
+fi
+exec bun "$launcher" -s "$prompt" "$@"
