@@ -31,8 +31,13 @@ ARG KUBECTL_SHA256=1e9045ec32bea85da43de85f0065358529ea7c7a152eca78154fba5b58c27
 # the version homelab-gitops scripts/prod-bootstrap/netbird-ci-join.sh uses.
 ARG NETBIRD_VERSION=0.81.3
 ARG NETBIRD_SHA256=cbdea310068e35449f034544d5137fefee8f6d948fffd020883ffc8b3bab63b1
+# bun, which LifeOS's tools, hooks and Pulse run on (README §LifeOS). 1.4.4: 2026-10-22,
+# at least two weeks old at pinning time. The sha256 is bun-linux-x64.zip's line in the
+# release's SHASUMS256.txt.
+ARG BUN_VERSION=1.4.4
+ARG BUN_SHA256=bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl libatomic1 xz-utils \
+ && apt-get install -y --no-install-recommends ca-certificates curl libatomic1 unzip xz-utils \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /dl
 RUN curl -fsSLo go.tgz "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
@@ -52,6 +57,9 @@ RUN curl -fsSLo go.tgz "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
  && curl -fsSLo netbird.tgz "https://github.com/netbirdio/netbird/releases/download/v${NETBIRD_VERSION}/netbird_${NETBIRD_VERSION}_linux_amd64.tar.gz" \
  && echo "${NETBIRD_SHA256}  netbird.tgz" | sha256sum -c - \
  && tar -xzf netbird.tgz -C /out/bin netbird \
+ && curl -fsSLo bun.zip "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-x64.zip" \
+ && echo "${BUN_SHA256}  bun.zip" | sha256sum -c - \
+ && unzip -q -j bun.zip bun-linux-x64/bun -d /out/bin \
  && chmod 0755 /out/bin/* \
  && rm -rf /dl/*
 ENV PATH=/usr/local/go/bin:/opt/node/bin:$PATH \
@@ -146,12 +154,14 @@ ARG PLAYWRIGHT_MCP_VERSION=0.0.84
 # testenv stage bakes the wheelhouse they install from. chromium and the two font packages
 # are for agents testing web apps (README §Browser testing) and for tetherd's Browser pane
 # (README §Tether Browser pane; tetherd finds `chromium` on PATH): without fonts pages
-# render boxes and screenshots are useless.
+# render boxes and screenshots are useless. ffmpeg, gh, imagemagick and yt-dlp are tools
+# LifeOS's Doctor checks for (README §LifeOS): audio/video, the Work system, image
+# inspection and YouTube ingestion.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      bash bsdextrautils ca-certificates chromium curl fonts-liberation fonts-noto-color-emoji \
-      git jq libatomic1 libssl3t64 make openssh-client openssh-server python3 python3-pip python3-venv python3-yaml ripgrep tmux util-linux \
-      xz-utils zlib1g \
+      bash bsdextrautils ca-certificates chromium curl ffmpeg fonts-liberation fonts-noto-color-emoji \
+      gh git imagemagick jq libatomic1 libssl3t64 make openssh-client openssh-server python3 python3-pip python3-venv python3-yaml ripgrep tmux util-linux \
+      xz-utils yt-dlp zlib1g \
  && rm -f /etc/ssh/ssh_host_* \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=toolchains /usr/local/go /usr/local/go
@@ -187,6 +197,8 @@ RUN npm install -g --prefix /usr/local "@anthropic-ai/claude-code@${CLAUDE_CODE_
  && fj version \
  && kubectl version --client \
  && netbird version \
+ && bun --version \
+ && ffmpeg -version >/dev/null && magick -version >/dev/null && gh --version >/dev/null && yt-dlp --version \
  && go version && node --version
 
 # `require('agentbox-browser')` and the `agentbox-browser` command; see README §Browser testing.
@@ -194,6 +206,9 @@ COPY --chmod=0755 browser /opt/agentbox/browser
 COPY --chmod=0755 entrypoint.sh resume.py prune_sessions.py resume-plan.sh agentbox-plan.sh fj-reauth.sh /opt/agentbox/
 # Optional NetBird join and its ssh ProxyCommand helper (README §NetBird).
 COPY --chmod=0755 netbird-join.sh socks5-connect.py /opt/agentbox/
+# LifeOS's core services, run by the entrypoint when LifeOS is on the home volume, and the
+# `lifeos` command, which launches Claude with LifeOS's system prompt (README §LifeOS).
+COPY --chmod=0755 lifeos-services.sh lifeos /opt/agentbox/
 # Root-owned and read-only for `agent`, so an agent can't loosen it. COPY --chmod also
 # gives the directory it creates 0644, which nobody can enter (sshd then can't read
 # the file, and the kubelet can't mount the authorized key under it), hence the chmod.
@@ -201,6 +216,7 @@ COPY --chmod=0644 sshd_config /etc/agentbox/sshd_config
 RUN chmod 0755 /etc/agentbox \
  && ln -s /opt/agentbox/agentbox-plan.sh /usr/local/bin/agentbox-plan \
  && ln -s /opt/agentbox/fj-reauth.sh /usr/local/bin/fj-reauth \
+ && ln -s /opt/agentbox/lifeos /usr/local/bin/lifeos \
  && ln -s /opt/agentbox/browser /usr/local/lib/node_modules/agentbox-browser \
  && ln -s /opt/agentbox/browser/cli.cjs /usr/local/bin/agentbox-browser \
  && groupadd -g 1000 agent \

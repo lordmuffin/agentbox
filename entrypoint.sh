@@ -32,6 +32,12 @@
 #      home volume, so it survives restarts. A supervisor restarts sshd if it
 #      exits (10 s apart). Every line is "agentbox: sshd ...", sshd's own log
 #      included. sshd failing never stops the harness.
+#   2c. LifeOS (README §LifeOS): when ~/.claude/LIFEOS is installed on the home volume,
+#      lifeos-services.sh runs its core background services in place of the systemd
+#      --user units the pod can't run: Pulse (supervised, 127.0.0.1:31337 only) plus
+#      Conduit, the insight builder, the deriver and model sync on their unit files'
+#      cadence. Every line is "agentbox: lifeos ...". Not installed, or failing, never
+#      stops the harness.
 #   3. No herdr Mobile Relay (docs/agentbox.md §Decisions, relay-in-pod: no).
 #   4. For each plan resume.py selects: get a pane in its worktree's workspace,
 #      `herdr agent start` the agent there (herd -R never starts one), then run
@@ -40,7 +46,7 @@
 #      "agentbox: resume failed <branch>: <why>" and that plan is not retried.
 #   5. SIGTERM/SIGINT: ^C each herd this script started (so no gate runs against
 #      an interrupted agent and burns the fix-up turn), Esc every plan's agent,
-#      stop sshd, stop tetherd (it denies pending approvals), `herdr server stop` (a clean
+#      stop sshd and LifeOS, stop tetherd (it denies pending approvals), `herdr server stop` (a clean
 #      stop keeps the workspaces for next time), wait up to
 #      AGENTBOX_STOP_TIMEOUT seconds, then kill what is left.
 #   6. Otherwise wait on the herdr server, so the container lives as long as it does.
@@ -104,6 +110,8 @@
 #   AGENTBOX_SSH_AUTHORIZED_KEYS  the mounted public key(s) sshd accepts; only checked here
 #                             for logging, sshd_config names the path (/etc/agentbox/ssh/authorized_keys)
 #   AGENTBOX_SSHD             off: don't run sshd at all (default on)
+#   AGENTBOX_LIFEOS           off: don't run LifeOS's services, installed or not (default on).
+#                             LIFEOS_PULSE, LIFEOS_JOBS, LIFEOS_TICK etc.: see lifeos-services.sh
 #   TETHER_TENANCY            single (default) or multi. multi needs the 32-byte seal key at
 #                             AGENTBOX_SEAL_KEY_FILE (/run/secrets/agentbox/tether-seal/key) and makes
 #                             this tetherd a hub (TETHER_COMPUTERS_DIR, default $HOME/.tether/computers).
@@ -165,6 +173,7 @@ AGENTBOX_SSHD_CONFIG=${AGENTBOX_SSHD_CONFIG:-/etc/agentbox/sshd_config}
 AGENTBOX_SSHD_DIR=${AGENTBOX_SSHD_DIR:-$HOME/.config/agentbox/sshd}
 AGENTBOX_SSH_AUTHORIZED_KEYS=${AGENTBOX_SSH_AUTHORIZED_KEYS:-/etc/agentbox/ssh/authorized_keys}
 AGENTBOX_SSHD=${AGENTBOX_SSHD:-on}
+AGENTBOX_LIFEOS=${AGENTBOX_LIFEOS:-on}
 export TETHER_PROXY_CLIENT_CA=${TETHER_PROXY_CLIENT_CA:-/run/secrets/agentbox/tetherd-server/ca.crt}
 # Home Assistant is gone (tether #48); tetherd only warns about these, so drop them.
 unset TETHER_HA_URL TETHER_HA_TOKEN_FILE TETHER_HA_NOTIFY_SERVICE TETHER_HA_CHANNEL
@@ -182,7 +191,7 @@ export AGENTBOX_HERDR_SESSION AGENTBOX_MAX_LIVE_AGENTS AGENTBOX_PRUNE_MANIFEST
 # background subshell (so SIGTERM is handled at once, not after a 90 s agent start).
 HERD_PANES=$AGENTBOX_RUNTIME_DIR/herd-panes
 
-herdr_pid="" tetherd_pid="" sshd_sup_pid="" netbird_pid="" nb_key="" tail_pid="" resume_pid="" stopping=0
+herdr_pid="" tetherd_pid="" sshd_sup_pid="" lifeos_pid="" netbird_pid="" nb_key="" tail_pid="" resume_pid="" stopping=0
 
 log() { printf 'agentbox: %s\n' "$*"; }
 
@@ -578,6 +587,32 @@ start_sshd() {
   log "sshd supervisor started (pid $sshd_sup_pid, listening on ${listen:-?} only)"
 }
 
+# --- 2c. lifeos ----------------------------------------------------------------------
+lifeos_home_bun() {  # ~/.bun/bin/bun -> the image's bun, unless the volume already has one
+  # LifeOS's Pulse scripts and hooks/lib/resolve-bin.ts call $HOME/.bun/bin/bun by path.
+  local home_bun=$HOME/.bun/bin/bun image_bun
+  image_bun=$(command -v bun 2>/dev/null) || { log "lifeos: no bun on PATH; $home_bun not linked"; return 0; }
+  if [[ -e $home_bun ]]; then return 0; fi
+  if mkdir -p "$(dirname "$home_bun")" && ln -sfn "$image_bun" "$home_bun"; then
+    log "lifeos: linked $home_bun -> $image_bun"
+  else
+    log "lifeos: could not link $home_bun -> $image_bun"
+  fi
+}
+
+start_lifeos() {  # LifeOS's core services (lifeos-services.sh), when it is installed on the volume
+  lifeos_home_bun
+  if [[ $AGENTBOX_LIFEOS == off ]]; then log "lifeos off (AGENTBOX_LIFEOS=off)"; return 0; fi
+  if [[ ! -f $HOME/.claude/LIFEOS/PULSE/pulse.ts ]]; then
+    log "lifeos not installed on this volume (run /LifeOS setup in Claude Code); services not started"
+    return 0
+  fi
+  # Its own trap stops Pulse and any job in flight; shutdown() must not run in the subshell.
+  ( trap - TERM INT; exec "$AGENTBOX_LIB/lifeos-services.sh" ) &
+  lifeos_pid=$!
+  log "lifeos services started (pid $lifeos_pid)"
+}
+
 # --- 4. resume -----------------------------------------------------------------------
 bootstrap_workspace() {  # the "agentbox" workspace herd runs in; reused if restored
   local ws
@@ -672,11 +707,12 @@ shutdown() {  # [exit code]
   # sshd first: a herdr client on the PC then sees a closed connection, not a
   # server going away under it. Open sessions end with the herdr server below.
   if [[ -n $sshd_sup_pid ]]; then kill -TERM "$sshd_sup_pid" 2>/dev/null || true; fi
+  if [[ -n $lifeos_pid ]]; then kill -TERM "$lifeos_pid" 2>/dev/null || true; fi
   if [[ -n $netbird_pid ]]; then kill -TERM "$netbird_pid" 2>/dev/null || true; fi
   if [[ -n $tetherd_pid ]]; then kill -TERM "$tetherd_pid" 2>/dev/null || true; fi
   if [[ -n $herdr_pid ]]; then herdr server stop >/dev/null 2>&1 || kill -TERM "$herdr_pid" 2>/dev/null || true; fi
 
-  for p in $sshd_sup_pid $netbird_pid $tetherd_pid $herdr_pid; do
+  for p in $sshd_sup_pid $lifeos_pid $netbird_pid $tetherd_pid $herdr_pid; do
     while kill -0 "$p" 2>/dev/null && ((SECONDS < deadline)); do sleep 1; done
     if kill -0 "$p" 2>/dev/null; then log "shutdown: pid $p still running, killing it"; kill -KILL "$p" 2>/dev/null || true; fi
   done
@@ -704,6 +740,7 @@ main() {
   setup_netbird || true
   start_tetherd
   start_sshd
+  start_lifeos
   log "herdr Mobile Relay: not run in the pod (docs/agentbox.md, relay-in-pod)"
   : >"$HERD_PANES"
   # The subshell must not run shutdown() itself on a signal: only the parent does.
