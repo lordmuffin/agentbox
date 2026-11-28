@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -278,6 +279,18 @@ class ScanTest(TreeCase):
         self.worktree("feat/a", state="running")
         self.assertEqual([p["branch"] for p in self.scan()], ["feat/a", "feat/z"])
         self.assertEqual(resume.scan(self.home / "nope", self.args_dir), [])
+
+    def test_newest_first_orders_by_state_mtime_like_prune(self):
+        for branch, mtime in (("feat/a", 1000), ("feat/b", 3000), ("feat/c", 2000)):
+            state = self.worktree(branch, state="running") / ".herd/run/state"
+            os.utime(state, (mtime, mtime))
+        self.assertEqual([p["branch"] for p in self.scan(newest_first=True)], ["feat/b", "feat/c", "feat/a"])
+        self.assertEqual([p["state_mtime"] for p in self.scan()], [1000, 3000, 2000])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            resume.main(["scan", "--newest-first", "--root", str(self.root), "--args-dir", str(self.args_dir)])
+        self.assertEqual([json.loads(l)["branch"] for l in out.getvalue().splitlines()],
+                         ["feat/b", "feat/c", "feat/a"])
 
     def test_main_prints_one_json_line_per_plan(self):
         self.worktree("feat/a", state="running")

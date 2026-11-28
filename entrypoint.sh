@@ -39,9 +39,13 @@
 #      cadence. Every line is "agentbox: lifeos ...". Not installed, or failing, never
 #      stops the harness.
 #   3. No herdr Mobile Relay (docs/agentbox.md §Decisions, relay-in-pod: no).
-#   4. For each plan resume.py selects: get a pane in its worktree's workspace,
-#      `herdr agent start` the agent there (herd -R never starts one), then run
-#      `herd plan -R <branch>` once in its own tab of the "agentbox" workspace.
+#   4. For each plan resume.py selects, newest first: get a pane in its worktree's
+#      workspace, `herdr agent start` the agent there (herd -R never starts one), then
+#      run `herd plan -R <branch>` once in its tab of the "agentbox" workspace, the
+#      same "herd <agent>" tab every start (duplicates left by older images are
+#      closed first). Agents herdr already restored count toward
+#      $AGENTBOX_MAX_LIVE_AGENTS; once that many are running, the remaining plans
+#      log "agentbox: resume deferred <branch>" and are left as they are.
 #      Every step logs a line starting "agentbox: resume"; a failure logs
 #      "agentbox: resume failed <branch>: <why>" and that plan is not retried.
 #   5. SIGTERM/SIGINT: ^C each herd this script started (so no gate runs against
@@ -56,8 +60,10 @@
 #                             (default: this script's dir)
 #   AGENTBOX_HERDR_SESSION    herdr's saved session, pruned before herdr starts
 #                             ($HOME/.config/herdr/session.json)
-#   AGENTBOX_MAX_LIVE_AGENTS  how many restored `claude --resume` panes to keep (6).
-#                             Each costs ~240 MB, so this is what bounds the restore
+#   AGENTBOX_MAX_LIVE_AGENTS  how many herd plans get an agent at start (6): the
+#                             restored `claude --resume` panes prune keeps, and the cap
+#                             resume stops starting fresh agents at. Each costs ~240 MB
+#                             before it does any work, so this is what bounds the start
 #                             against the container's memory limit. 0 keeps none.
 #   AGENTBOX_MAX_ADHOC_AGENTS  how many restored sessions with no herd plan (Tether's, or
 #                             ones started by hand) to keep on top of those (6), most
@@ -634,8 +640,36 @@ worktree_pane() {  # <repo> <worktree> <agent>: a shell pane in the worktree's w
   fi
 }
 
-resume_one() {  # <plan JSON line from resume.py>
-  local line=$1 branch repo wt agent kind stage status auto pane ws tab cmd
+dedupe_herd_tabs() {  # <agentbox workspace>: close all but the newest "herd <agent>" tab per agent
+  # Up to 0.3.63 every start opened a new herd tab per resumed plan and never
+  # closed the old one. herdr saves and restores them all, each a shell, so a
+  # crash-looping box gained a dozen panes a restart (595 tabs on 2026-11-28).
+  # The newest tab of each label is kept: it has the last run's scrollback.
+  local ws=$1 tabs tab n=0
+  tabs=$(herdr tab list --workspace "$ws" | jq -r '
+    [.result.tabs[] | select(.label | startswith("herd "))] | group_by(.label)[] | .[:-1][] | .tab_id') || return 0
+  while IFS= read -r tab; do
+    [[ -n $tab ]] || continue
+    if herdr tab close "$tab" >/dev/null 2>&1; then n=$((n + 1)); fi
+  done <<<"$tabs"
+  ((n == 0)) || log "resume: closed $n duplicate herd tabs in the agentbox workspace"
+}
+
+herd_tab_pane() {  # <agentbox workspace> <repo> <agent>: the plan's herd tab pane, opened if missing
+  local ws=$1 repo=$2 agent=$3 tab
+  tab=$(herdr tab list --workspace "$ws" |
+        jq -r --arg l "herd $agent" '[.result.tabs[] | select(.label == $l)][-1].tab_id // empty') || return 1
+  if [[ -n $tab ]]; then
+    herdr pane list --workspace "$ws" |
+      jq -re --arg t "$tab" '[.result.panes[] | select(.tab_id == $t)][0].pane_id'
+  else
+    herdr tab create --workspace "$ws" --cwd "$repo" --label "herd $agent" --no-focus |
+      jq -re '.result.root_pane.pane_id'
+  fi
+}
+
+resume_one() {  # <plan JSON line from resume.py>; counts in resume_plans' live_agents/max_live
+  local line=$1 branch repo wt agent kind stage status auto pane ws cmd
   local -a args
   branch=$(jq -r .branch <<<"$line") repo=$(jq -r .repo <<<"$line") agent=$(jq -r .agent <<<"$line")
   kind=$(jq -r .kind <<<"$line") stage=$(jq -r .stage <<<"$line") status=$(jq -r .status <<<"$line")
@@ -644,19 +678,26 @@ resume_one() {  # <plan JSON line from resume.py>
   mapfile -t args < <(jq -r '.agent_args[]' <<<"$line")
   log "resume $branch: stage $stage ($status), agent $agent, kind $kind, permission-mode auto: $auto"
 
-  if ! pane=$(worktree_pane "$repo" "$wt" "$agent"); then
-    log "resume failed $branch: no herdr pane for $wt"; return 0
-  fi
+  # A fresh start is what the cap refuses: without it every in-progress plan got
+  # an agent, the ones prune had just stripped included, and the box was
+  # OOM-killed on every start (2026-11-28). Restored agents are already counted.
   if herdr agent get "$agent" >/dev/null 2>&1; then
     log "resume $branch: agent $agent already exists, not starting another"
-  elif ! herdr agent start "$agent" --kind "$kind" --pane "$pane" --timeout "$AGENTBOX_AGENT_START_TIMEOUT" -- "${args[@]}" >/dev/null 2>&1; then
-    log "resume failed $branch: agent start failed in pane $pane; not running herd plan -R (herdr agent read $agent)"
+  elif ((live_agents >= max_live)); then
+    log "resume deferred $branch: $live_agents plan agents running, the AGENTBOX_MAX_LIVE_AGENTS cap; left as is (README §Resume by hand)"
     return 0
+  else
+    if ! pane=$(worktree_pane "$repo" "$wt" "$agent"); then
+      log "resume failed $branch: no herdr pane for $wt"; return 0
+    fi
+    if ! herdr agent start "$agent" --kind "$kind" --pane "$pane" --timeout "$AGENTBOX_AGENT_START_TIMEOUT" -- "${args[@]}" >/dev/null 2>&1; then
+      log "resume failed $branch: agent start failed in pane $pane; not running herd plan -R (herdr agent read $agent)"
+      return 0
+    fi
+    live_agents=$((live_agents + 1))
   fi
 
-  if ! { ws=$(bootstrap_workspace) &&
-         tab=$(herdr tab create --workspace "$ws" --cwd "$repo" --label "herd $agent" --no-focus) &&
-         pane=$(jq -re '.result.root_pane.pane_id' <<<"$tab"); }; then
+  if ! { ws=$(bootstrap_workspace) && pane=$(herd_tab_pane "$ws" "$repo" "$agent"); }; then
     log "resume failed $branch: could not open a herd tab in the agentbox workspace"; return 0
   fi
   printf -v cmd '%q ' "$AGENTBOX_LIB/resume-plan.sh" "$repo" "$branch"
@@ -668,11 +709,21 @@ resume_one() {  # <plan JSON line from resume.py>
 }
 
 resume_plans() {
-  local plans line action
-  if ! plans=$(python3 "$AGENTBOX_LIB/resume.py" scan --root "$AGENTBOX_WT_ROOT" --args-dir "$AGENTBOX_PLAN_ARGS_DIR"); then
+  local plans line action ws agent live_agents=0 max_live=$AGENTBOX_MAX_LIVE_AGENTS
+  # prune_sessions.py falls back to 6 on a value that isn't a number; so does the cap.
+  [[ $max_live =~ ^[0-9]+$ ]] || max_live=6
+  # Newest first, the order prune keeps live bindings in, so the cap keeps the same plans.
+  if ! plans=$(python3 "$AGENTBOX_LIB/resume.py" scan --newest-first --root "$AGENTBOX_WT_ROOT" \
+                 --args-dir "$AGENTBOX_PLAN_ARGS_DIR"); then
     log "resume failed: resume.py scan exited non-zero; nothing resumed"; return 0
   fi
   [[ -n $plans ]] || { log "resume: no herd plans under $AGENTBOX_WT_ROOT"; return 0; }
+  if ws=$(bootstrap_workspace); then dedupe_herd_tabs "$ws"; fi
+  # An agent herdr restored (one prune kept) costs its memory whether or not it
+  # is resumed, so all of them count before any fresh start is weighed.
+  while IFS= read -r agent; do
+    if [[ -n $agent ]] && herdr agent get "$agent" >/dev/null 2>&1; then live_agents=$((live_agents + 1)); fi
+  done < <(jq -r 'select(.action == "resume") | .agent' <<<"$plans")
   while IFS= read -r line; do
     action=$(jq -r .action <<<"$line")
     case $action in
