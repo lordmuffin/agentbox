@@ -330,6 +330,11 @@ class Workload(unittest.TestCase):
         for key in ("hostNetwork", "hostPID", "hostIPC"):
             self.assertFalse(self.pod.get(key, False), key)
 
+    def test_root_filesystem_stays_writable_for_the_uv_cache(self):
+        # The image's uv cache (/opt/uv/cache, README §jarvis-voice tests) is written on every
+        # sync, in the container's own layer; a read-only root filesystem breaks every `uv sync`.
+        self.assertIs(self.c["securityContext"]["readOnlyRootFilesystem"], False)
+
     def test_no_hostpath(self):
         for v in self.pod["volumes"]:
             self.assertNotIn("hostPath", v, v["name"])
