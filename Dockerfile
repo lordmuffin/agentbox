@@ -11,8 +11,8 @@
 #
 # /home/agent is the PVC, so nothing the image provides lives there: tools go in
 # /usr/local and /opt, and first-run setup of $HOME is the entrypoint's job.
-# apt packages come from trixie as of the build; the base digest pins the rest.
-# Both Debian FROMs are the same digest (debian base-image in §Decisions).
+# apt packages come from trixie (and PGDG, for PostgreSQL 16 only) as of the build; the
+# base digest pins the rest. Every Debian FROM is the same digest (debian base-image in §Decisions).
 
 # --- toolchains: Go and Node (also shipped in the final image), plus single binaries.
 FROM debian:trixie-20261104-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS toolchains
@@ -36,6 +36,21 @@ ARG NETBIRD_SHA256=cbdea310068e35449f034544d5137fefee8f6d948fffd020883ffc8b3bab6
 # release's SHASUMS256.txt.
 ARG BUN_VERSION=1.4.4
 ARG BUN_SHA256=bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c
+# uv and uvx, which jarvis-voice's `make deps` and `make test` run (README §jarvis-voice tests).
+# 0.13.8: 2026-11-12, at least two weeks old at pinning time. The sha256 is the release's
+# uv-x86_64-unknown-linux-gnu.tar.gz.sha256. The jarvis-testenv stage bakes its cache with this
+# same binary, so a bump here means a rebake (same VERSION bump).
+ARG UV_VERSION=0.13.8
+ARG UV_SHA256=5acfd9177cfecf0bf87578f059728215ccc884388988f55f7a65041b57387d91
+# actionlint, for linting any repo's workflows without uvx. 1.7.12: 2026-03-30. The sha256 is
+# the line in the release's actionlint_1.7.12_checksums.txt.
+ARG ACTIONLINT_VERSION=1.7.12
+ARG ACTIONLINT_SHA256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+# Temurin JDK 17, the JDK jarvis-voice's Android build uses (README §jarvis-voice tests; no
+# Android SDK). 17.0.21+9: 2026-10-22 (17.0.21.1+2 was under two weeks old at pinning time).
+# The sha256 is the release's .tar.gz.sha256.txt and the Adoptium API's checksum.
+ARG JDK_VERSION=17.0.21+9
+ARG JDK_SHA256=8b9b611d917e3dfd8419d3566b5949226f69b052fed7e109c1368add1dfe8711
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl libatomic1 unzip xz-utils \
  && rm -rf /var/lib/apt/lists/*
@@ -60,7 +75,23 @@ RUN curl -fsSLo go.tgz "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
  && curl -fsSLo bun.zip "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-x64.zip" \
  && echo "${BUN_SHA256}  bun.zip" | sha256sum -c - \
  && unzip -q -j bun.zip bun-linux-x64/bun -d /out/bin \
+ && curl -fsSLo uv.tgz "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz" \
+ && echo "${UV_SHA256}  uv.tgz" | sha256sum -c - \
+ && tar -xzf uv.tgz -C /out/bin --strip-components=1 uv-x86_64-unknown-linux-gnu/uv uv-x86_64-unknown-linux-gnu/uvx \
+ && curl -fsSLo actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+ && echo "${ACTIONLINT_SHA256}  actionlint.tgz" | sha256sum -c - \
+ && tar -xzf actionlint.tgz -C /out/bin actionlint \
  && chmod 0755 /out/bin/* \
+ && rm -rf /dl/*
+# The JDK's tag is jdk-<version> and its file name uses _ for the +. lib/src.zip (the JDK's
+# own sources, 50 MB) is for IDEs; jmods stays, because the Android Gradle plugin runs jlink.
+RUN jdk_tag="jdk-$(printf %s "$JDK_VERSION" | sed 's/+/%2B/')" \
+ && jdk_file="OpenJDK17U-jdk_x64_linux_hotspot_$(printf %s "$JDK_VERSION" | tr + _).tar.gz" \
+ && curl -fsSLo jdk.tgz "https://github.com/adoptium/temurin17-binaries/releases/download/${jdk_tag}/${jdk_file}" \
+ && echo "${JDK_SHA256}  jdk.tgz" | sha256sum -c - \
+ && mkdir /opt/jdk-17 && tar -xzf jdk.tgz -C /opt/jdk-17 --strip-components=1 \
+ && rm -f /opt/jdk-17/lib/src.zip \
+ && /opt/jdk-17/bin/java -version \
  && rm -rf /dl/*
 ENV PATH=/usr/local/go/bin:/opt/node/bin:$PATH \
     GOTOOLCHAIN=local \
@@ -132,6 +163,68 @@ RUN --mount=type=secret,id=forgejo_read_token,required=true \
 WORKDIR /src/homelab-gitops
 RUN TDD_PREBAKED=/opt/homelab-test-env scripts/tdd/prebake.sh
 
+# --- jarvis-testenv: jarvis-voice's Python test dependencies (README §jarvis-voice tests).
+# PyPI is not on the pod's egress allowlist, so the pod's `uv sync` can only install from a
+# cache baked here, where the build has network. It is filled by the `uv sync --frozen` that
+# jarvis-voice's `make deps` runs, for server/ and linux/, plus the actionlint-py its
+# `make lint-workflows` runs through uvx, then proven complete by an offline sync of a copy at
+# another path (the editable builds resolve hatchling again there). Python is uv's own 3.12
+# (server/.python-version), so the cached cp312 wheels match the interpreter the pod's uv
+# picks. jarvis-voice is public on GitHub, so the clone needs no token, and both builds reach
+# github.com. JARVIS_VOICE_REF must be a commit on the GitHub mirror's main. Bump it and VERSION
+# together when server/uv.lock, linux/uv.lock or server/.python-version change; until then uv
+# in the pod fails on a changed dependency (network disabled, not in the cache).
+# The Makefile runs actionlint-py unpinned; an offline resolve settles on the version in the
+# cache, so the pin here (the same actionlint as ACTIONLINT_VERSION) is what the pod runs.
+# hatchling, the editable builds' backend, is whatever is latest at build time.
+FROM toolchains AS jarvis-testenv
+ARG JARVIS_VOICE_REF=197da25bb9f8c824e7e8ebf60b8cd32cc230ae56
+ARG JARVIS_VOICE_REPO=https://github.com/lordmuffin/jarvis-voice.git
+ARG ACTIONLINT_PY_VERSION=1.7.12.25
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git \
+ && rm -rf /var/lib/apt/lists/*
+ENV PATH=/out/bin:$PATH \
+    UV_CACHE_DIR=/opt/uv/cache \
+    UV_PYTHON_INSTALL_DIR=/opt/uv/python \
+    UV_LINK_MODE=copy
+WORKDIR /src
+RUN git clone --quiet "$JARVIS_VOICE_REPO" jarvis-voice \
+ && git -C jarvis-voice -c advice.detachedHead=false checkout --quiet "${JARVIS_VOICE_REF}"
+WORKDIR /src/jarvis-voice
+RUN uv python install --no-bin "$(cat server/.python-version)" \
+ && (cd server && uv sync --frozen) \
+ && (cd linux && uv sync --frozen) \
+ && uvx --from "actionlint-py==${ACTIONLINT_PY_VERSION}" actionlint -version \
+ && cp -a /src/jarvis-voice /tmp/jv-offline \
+ && rm -rf /tmp/jv-offline/server/.venv /tmp/jv-offline/linux/.venv \
+ && (cd /tmp/jv-offline/server && UV_OFFLINE=1 uv sync --frozen && UV_OFFLINE=1 uv run ruff --version) \
+ && (cd /tmp/jv-offline/linux && UV_OFFLINE=1 uv sync --frozen && UV_OFFLINE=1 uv run pytest --version) \
+ && UV_OFFLINE=1 uvx --from actionlint-py actionlint -version \
+ && rm -rf /tmp/jv-offline
+
+# --- pgdg: the PostgreSQL Global Development Group's apt repo, for postgresql-16 (Debian trixie
+# ships 17 only; jarvis-voice's tests want 16's pg_dump and server). The key is fetched here and
+# accepted only if it is the one key with PGDG's published fingerprint; the final stage gets
+# the dearmored keyring and a sources entry, nothing else. The entry is http, as Debian's own
+# are: the final stage has no CA certificates at its first `apt-get update`, and apt checks
+# every index against Signed-By either way.
+FROM debian:trixie-20261104-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS pgdg
+ARG PGDG_FINGERPRINT=B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl gnupg \
+ && rm -rf /var/lib/apt/lists/*
+RUN export GNUPGHOME="$(mktemp -d)" \
+ && curl -fsSLo /tmp/pgdg.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+ && fprs="$(gpg --batch --with-colons --show-keys /tmp/pgdg.asc | awk -F: '$1 == "pub" { p = 1; next } p && $1 == "fpr" { print $10; p = 0 }')" \
+ && echo "pgdg key fingerprint(s): ${fprs}" \
+ && test "$fprs" = "$PGDG_FINGERPRINT" \
+ && mkdir -p /out \
+ && gpg --batch --dearmor -o /out/apt.postgresql.org.gpg /tmp/pgdg.asc \
+ && printf '%s\n' 'Types: deb' 'URIs: http://apt.postgresql.org/pub/repos/apt' \
+      'Suites: trixie-pgdg' 'Components: main 16' 'Signed-By: /usr/share/keyrings/apt.postgresql.org.gpg' \
+      > /out/pgdg.sources
+
 # --- the image.
 FROM debian:trixie-20261104-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
 ARG CLAUDE_CODE_VERSION=2.1.325
@@ -156,13 +249,27 @@ ARG PLAYWRIGHT_MCP_VERSION=0.0.84
 # (README §Tether Browser pane; tetherd finds `chromium` on PATH): without fonts pages
 # render boxes and screenshots are useless. ffmpeg, gh, imagemagick and yt-dlp are tools
 # LifeOS's Doctor checks for (README §LifeOS): audio/video, the Work system, image
-# inspection and YouTube ingestion.
+# inspection and YouTube ingestion. postgresql-16 and postgresql-client-16 (from PGDG) are
+# jarvis-voice's test database, run by agentbox-pg, and its pg_dump/pg_restore 16
+# (README §PostgreSQL for tests); the server package is installed last, once
+# postgresql-common's create_main_cluster is off, so its postinst makes no cluster in the image.
+# ssl-cert (a postgresql-common dependency) generates a snakeoil key pair; it is deleted, like
+# the ssh host keys, and nothing here uses it (agentbox-pg runs without TLS on loopback).
+# python3-pytest is for jarvis-voice's `make lint`, which runs pytest on the system python3.
+COPY --from=pgdg /out/apt.postgresql.org.gpg /usr/share/keyrings/apt.postgresql.org.gpg
+COPY --from=pgdg /out/pgdg.sources /etc/apt/sources.list.d/pgdg.sources
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       bash bsdextrautils ca-certificates chromium curl ffmpeg fonts-liberation fonts-noto-color-emoji \
       gh git imagemagick jq libatomic1 libssl3t64 make openssh-client openssh-server python3 python3-pip python3-venv python3-yaml ripgrep tmux util-linux \
+      postgresql-common postgresql-client-16 python3-pytest \
       xz-utils yt-dlp zlib1g \
  && rm -f /etc/ssh/ssh_host_* \
+ && sed -ri 's/^#?\s*(create_main_cluster)\s*=.*$/\1 = false/' /etc/postgresql-common/createcluster.conf \
+ && grep -qx 'create_main_cluster = false' /etc/postgresql-common/createcluster.conf \
+ && apt-get install -y --no-install-recommends postgresql-16 \
+ && test ! -e /etc/postgresql/16/main \
+ && rm -f /etc/ssl/private/ssl-cert-snakeoil.key /etc/ssl/certs/ssl-cert-snakeoil.pem \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=toolchains /usr/local/go /usr/local/go
 COPY --from=toolchains /opt/node /opt/node
@@ -171,7 +278,22 @@ COPY --from=tetherd /out/bin/tetherd /usr/local/bin/tetherd
 COPY --from=herd /out/usr/local/ /usr/local/
 # Root-owned and read-only; `make deps` / `make tools` install from it offline.
 COPY --from=testenv /opt/homelab-test-env /opt/homelab-test-env
-ENV PATH=/usr/local/go/bin:/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+COPY --from=toolchains /opt/jdk-17 /opt/jdk-17
+# jarvis-voice's baked uv state (README §jarvis-voice tests). uv's Python stays root-owned; its
+# cache must be writable, because uv takes a lock in it and adds entries even when every wheel
+# is already there, so it belongs to `agent` and its writes land in the container's own layer
+# (the agent container's root filesystem is writable; they are gone at the next restart).
+COPY --from=jarvis-testenv /opt/uv/python /opt/uv/python
+COPY --from=jarvis-testenv --chown=1000:1000 /opt/uv/cache /opt/uv/cache
+# UV_OFFLINE: PyPI is unreachable from the pod, and online uv revalidates cached index pages
+# and fails when it can't, instead of using them, so every uv command works from the cache
+# alone. UV_LINK_MODE=copy: the cache and the checkouts are on different filesystems.
+ENV PATH=/usr/local/go/bin:/opt/node/bin:/opt/jdk-17/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    JAVA_HOME=/opt/jdk-17 \
+    UV_CACHE_DIR=/opt/uv/cache \
+    UV_PYTHON_INSTALL_DIR=/opt/uv/python \
+    UV_OFFLINE=1 \
+    UV_LINK_MODE=copy \
     GOTOOLCHAIN=local \
     GOPROXY=https://proxy.golang.org \
     DISABLE_AUTOUPDATER=1 \
@@ -199,6 +321,12 @@ RUN npm install -g --prefix /usr/local "@anthropic-ai/claude-code@${CLAUDE_CODE_
  && netbird version \
  && bun --version \
  && ffmpeg -version >/dev/null && magick -version >/dev/null && gh --version >/dev/null && yt-dlp --version \
+ && uv --version && uvx --version && actionlint -version \
+ && uv --no-cache python find 3.12 \
+ && java -version \
+ && pg_dump --version | grep -q '(PostgreSQL) 16\.' && pg_restore --version | grep -q '(PostgreSQL) 16\.' \
+ && psql --version && /usr/lib/postgresql/16/bin/postgres --version \
+ && python3 -m pytest --version \
  && go version && node --version
 
 # `require('agentbox-browser')` and the `agentbox-browser` command; see README §Browser testing.
@@ -209,6 +337,8 @@ COPY --chmod=0755 netbird-join.sh socks5-connect.py /opt/agentbox/
 # LifeOS's core services, run by the entrypoint when LifeOS is on the home volume, and the
 # `lifeos` command, which launches Claude with LifeOS's system prompt (README §LifeOS).
 COPY --chmod=0755 lifeos-services.sh lifeos /opt/agentbox/
+# `agentbox-pg`, the throwaway PostgreSQL 16 for test suites (README §PostgreSQL for tests).
+COPY --chmod=0755 agentbox-pg.sh /opt/agentbox/
 # Root-owned and read-only for `agent`, so an agent can't loosen it. COPY --chmod also
 # gives the directory it creates 0644, which nobody can enter (sshd then can't read
 # the file, and the kubelet can't mount the authorized key under it), hence the chmod.
@@ -217,6 +347,7 @@ RUN chmod 0755 /etc/agentbox \
  && ln -s /opt/agentbox/agentbox-plan.sh /usr/local/bin/agentbox-plan \
  && ln -s /opt/agentbox/fj-reauth.sh /usr/local/bin/fj-reauth \
  && ln -s /opt/agentbox/lifeos /usr/local/bin/lifeos \
+ && ln -s /opt/agentbox/agentbox-pg.sh /usr/local/bin/agentbox-pg \
  && ln -s /opt/agentbox/browser /usr/local/lib/node_modules/agentbox-browser \
  && ln -s /opt/agentbox/browser/cli.cjs /usr/local/bin/agentbox-browser \
  && groupadd -g 1000 agent \

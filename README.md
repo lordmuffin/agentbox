@@ -55,6 +55,84 @@ The pod has no display and no user namespaces, so Chromium always runs headless 
 - A site behind a private CA needs `AGENTBOX_BROWSER_IGNORE_HTTPS_ERRORS=1`; the MCP server picks
   it up at the next start. Headed mode needs a display and is not supported.
 
+## jarvis-voice tests
+
+lordmuffin/jarvis-voice's `make test` and `make test-all` need uv, Python 3.12, a PostgreSQL 16
+and its `pg_dump`, which the pod can't fetch at run time: PyPI is not on its egress allowlist
+(homelab-gitops `docs/agentbox.md` §Containment), and nor are Debian's mirrors or Playwright's
+browser CDN. The image carries:
+
+| What | Where | Why |
+|---|---|---|
+| uv, uvx (`UV_VERSION`, sha256-checked) | `/usr/local/bin` | `make deps`, `uv run` |
+| uv's CPython 3.12 | `/opt/uv/python` (`UV_PYTHON_INSTALL_DIR`), root-owned | `server/.python-version` |
+| A uv cache with every wheel `uv sync --frozen` installs for `server/` and `linux/`, hatchling, and actionlint-py | `/opt/uv/cache` (`UV_CACHE_DIR`), owned by `agent` | PyPI is unreachable |
+| actionlint (`ACTIONLINT_VERSION`, sha256-checked) | `/usr/local/bin` | workflow lint without uvx |
+| PostgreSQL 16 server and client, from PGDG | `/usr/lib/postgresql/16/bin`, `pg_dump`/`pg_restore`/`psql` on PATH | the integration tests and `test_backup.py` |
+| Temurin JDK 17 (`JDK_VERSION`, sha256-checked) | `/opt/jdk-17` (`JAVA_HOME`, on PATH) | the Android build's JDK |
+| pytest for the system python3 (`python3-pytest`) | apt | `make lint`'s `scripts/lint` tests |
+
+The cache is baked by the `jarvis-testenv` stage from jarvis-voice at `JARVIS_VOICE_REF` (a commit
+on its GitHub mirror's main) with the same `uv sync --frozen` its `make deps` runs, and the build
+proves it complete with an offline sync of a copy at another path. `UV_OFFLINE=1` is set for every
+process: online, uv revalidates its cached index pages (the editable builds resolve hatchling, uvx
+resolves actionlint-py) and fails when PyPI refuses the connection, so offline is the only mode
+that works here. Offline, an unpinned `uvx --from actionlint-py` settles on the cached version
+(`ACTIONLINT_PY_VERSION`). It also means uv downloads nothing, Python builds included; for a
+one-off download over an allowed host, run `env -u UV_OFFLINE uv ...`. uv takes a lock in its
+cache and writes entries on every sync, so the
+cache is `agent`'s and its writes go to the container's writable layer, reset at every restart;
+that needs the agent container's `readOnlyRootFilesystem: false` (deploy/k8s/base). Venvs live in
+each checkout and are copied from the cache (`UV_LINK_MODE=copy`), because the cache and the PVC
+are different filesystems.
+
+When jarvis-voice changes `server/uv.lock`, `linux/uv.lock` or `server/.python-version`, bump
+`JARVIS_VOICE_REF` and `VERSION`: until then uv fails on a changed dependency in the pod, saying
+the network is disabled and the package is not in its cache, and everything else keeps working.
+
+A full run, in a herdr pane (an ssh shell doesn't get the image's environment):
+
+    make deps                        # uv syncs offline, npm ci over the allowed registry; its last step, the legacy pip install, fails
+    agentbox-pg run make -k test-all # the legacy, e2e and legacy-ratchet steps fail here (below); -k runs the rest
+
+What does not run here:
+
+- **Legacy service** (`src/jarvis_voice`, `make test-legacy`, and `make deps`' last line). Its
+  `requirements.txt` is unpinned and pulls faster-whisper's ML wheels (CTranslate2, PyAV, ONNX
+  Runtime, several hundred MB), and Debian's python3 refuses a system-wide `pip install`. Not baked.
+- **Playwright** (`make test-e2e`). jarvis-voice's `playwright.config.ts` launches Playwright's own
+  Chromium build, which `npx playwright install` downloads from a CDN the pod can't reach. The
+  image's Debian Chromium does run `@playwright/test` (1.64.0 against Chromium 156, checked in the
+  pod) once the config passes it as `launchOptions.executablePath`, for example from
+  `process.env.AGENTBOX_CHROMIUM`; that is a jarvis-voice change. Chromium's system libraries are
+  already in the image (§Browser testing).
+- **Android** (`make test-android`). It skips unless `ANDROID_HOME` is set as well as a JDK, and the
+  image has no Android SDK (several hundred MB, under Google's SDK licence). The SDK's hosts and
+  Maven Central answered from the pod on 2026-11-29, so an SDK on the home volume is possible,
+  but they are not on the allowlist by name and may not stay reachable.
+- **macOS and swiftlint**, which skip off macOS. **Docker**, so testcontainers: no privileged
+  mode and no Docker socket in the pod; the Postgres below takes its place.
+
+## PostgreSQL for tests
+
+`agentbox-pg` runs a throwaway PostgreSQL 16 as the calling user: initialised on first use in
+`$AGENTBOX_PG_DIR` (default `${TMPDIR:-/tmp}/agentbox-pg-<uid>`, the pod's `/tmp` emptyDir),
+listening on `127.0.0.1:$AGENTBOX_PG_PORT` (5432) and a Unix socket in that 0700 directory, with
+trust authentication and fsync off. Nothing starts it at pod start, and it is gone with the pod.
+
+    agentbox-pg start               # prints postgresql://agent@127.0.0.1:5432/postgres
+    agentbox-pg run make test-all   # start, then run the command with the variables below
+    eval "$(agentbox-pg env)"       # PGHOST PGPORT PGUSER PGDATABASE JARVIS_LIVE_TEST_DATABASE_URL
+    agentbox-pg status              # exit 3 when it isn't running
+    agentbox-pg stop
+    agentbox-pg destroy             # stop and delete the data directory
+
+`JARVIS_LIVE_TEST_DATABASE_URL` is what jarvis-voice's server tests and its Playwright harness use
+instead of a testcontainer. The bootstrap user is a superuser, so tests can create databases.
+Trust on loopback means any process in the pod (all of them run as `agent`, or as root in a
+NetBird sidecar) can connect; keep only test data in it. `destroy` deletes only a directory
+`agentbox-pg` made.
+
 ## Tether Browser pane
 
 tetherd's Browser pane (tether `docs/host-browser.md`) runs the same Chromium: the PWA's 🌐
@@ -242,7 +320,8 @@ first.
 `tests/test_resume.py` covers which herd plans the entrypoint resumes,
 `tests/test_resume_shell.py` the entrypoint's resume step against a fake herdr (the cap
 and the herd tabs; needs `jq`), `tests/test_prune_sessions.py` which restored agent
-bindings survive a prune, and
+bindings survive a prune, `tests/test_agentbox_pg.py` `agentbox-pg` against a fake `initdb`
+and `pg_ctl`, and
 `tests/test_image.py` holds the Dockerfile, entrypoint and workflows to their rules, and
 `tests/deploy/` the Kubernetes manifests (with `HOMELAB_GITOPS=<checkout>` and `kustomize`
 for the checks that read platform files or render; see [deploy/README.md](deploy/README.md)).

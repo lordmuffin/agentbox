@@ -1214,5 +1214,128 @@ class LifeosServices(unittest.TestCase):
         self.assertIn("agentbox: lifeos demo exited 3", p.stdout)
 
 
+def stage(name):
+    """The instructions of the build stage `FROM ... AS <name>`, up to the next FROM."""
+    ins = instructions()
+    start = next(n for n, (i, a) in enumerate(ins) if i == "FROM" and a.split()[-1] == name)
+    end = next((n for n, (i, _) in enumerate(ins) if n > start and i == "FROM"), len(ins))
+    return ins[start:end]
+
+
+def final_stage():
+    ins = instructions()
+    return ins[max(n for n, (i, _) in enumerate(ins) if i == "FROM"):]
+
+
+class JarvisVoiceTools(unittest.TestCase):
+    """README §jarvis-voice tests: what `make test` / `make test-all` need, baked in."""
+
+    def setUp(self):
+        self.text = DOCKERFILE.read_text()
+        self.final = final_stage()
+        self.final_runs = " ".join(a for i, a in self.final if i == "RUN")
+        self.final_env = " ".join(a for i, a in self.final if i == "ENV")
+
+    def test_downloads_are_pinned_and_checked_by_sha256(self):
+        for name, archive, url in (
+            ("UV", "uv.tgz", "releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz"),
+            ("ACTIONLINT", "actionlint.tgz",
+             "releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"),
+            ("JDK", "jdk.tgz", "adoptium/temurin17-binaries/releases/download/${jdk_tag}/${jdk_file}"),
+        ):
+            self.assertRegex(self.text, rf"ARG {name}_VERSION=\d+\.\d+\.\d+(\+\d+)?\n", name)
+            self.assertRegex(self.text, rf"ARG {name}_SHA256=[0-9a-f]{{64}}\n", name)
+            self.assertIn(f'echo "${{{name}_SHA256}}  {archive}" | sha256sum -c -', self.text)
+            self.assertIn(url, self.text)
+
+    def test_tools_land_on_path_and_are_run_at_build(self):
+        self.assertIn("uv-x86_64-unknown-linux-gnu/uv uv-x86_64-unknown-linux-gnu/uvx", self.text)
+        self.assertIn("tar -xzf actionlint.tgz -C /out/bin actionlint", self.text)
+        for check in ("uv --version", "uvx --version", "actionlint -version", "java -version",
+                      "uv --no-cache python find 3.12", "python3 -m pytest --version"):
+            self.assertIn(check, self.final_runs)
+
+    def test_the_jdk_is_java_home_and_on_path(self):
+        copies = [a for i, a in self.final if i == "COPY"]
+        self.assertIn("--from=toolchains /opt/jdk-17 /opt/jdk-17", copies)
+        self.assertIn("JAVA_HOME=/opt/jdk-17", self.final_env)
+        self.assertRegex(self.final_env, r"PATH=[^ ]*:/opt/jdk-17/bin:")
+
+    def test_uv_runs_offline_from_the_baked_cache(self):
+        for setting in ("UV_CACHE_DIR=/opt/uv/cache", "UV_PYTHON_INSTALL_DIR=/opt/uv/python",
+                        "UV_OFFLINE=1", "UV_LINK_MODE=copy"):
+            self.assertIn(setting, self.final_env)
+        copies = [a for i, a in self.final if i == "COPY"]
+        # uv refuses a cache it can't write (it locks it), so the cache is agent's; the Python is not.
+        self.assertIn("--from=jarvis-testenv --chown=1000:1000 /opt/uv/cache /opt/uv/cache", copies)
+        self.assertIn("--from=jarvis-testenv /opt/uv/python /opt/uv/python", copies)
+
+    def test_the_bake_is_from_a_pinned_public_checkout_and_proven_offline(self):
+        self.assertRegex(self.text, r"ARG JARVIS_VOICE_REF=[0-9a-f]{40}\n")
+        self.assertIn("ARG JARVIS_VOICE_REPO=https://github.com/lordmuffin/jarvis-voice.git\n", self.text)
+        ins = stage("jarvis-testenv")
+        runs = " ".join(a for i, a in ins if i == "RUN")
+        # Public repo: no token reaches this stage.
+        self.assertNotIn("--mount=type=secret", runs)
+        self.assertIn('checkout --quiet "${JARVIS_VOICE_REF}"', runs)
+        self.assertIn('uv python install --no-bin "$(cat server/.python-version)"', runs)
+        for project in ("server", "linux"):
+            self.assertIn(f"(cd {project} && uv sync --frozen)", runs)
+            self.assertIn(f"(cd /tmp/jv-offline/{project} && UV_OFFLINE=1 uv sync --frozen", runs)
+        # Baked pinned; then run unpinned and offline, as the pod's Makefile runs it.
+        self.assertRegex(self.text, r"ARG ACTIONLINT_PY_VERSION=\d+(\.\d+){3}\n")
+        online = runs.index('uvx --from "actionlint-py==${ACTIONLINT_PY_VERSION}" actionlint -version')
+        self.assertLess(online, runs.index("UV_OFFLINE=1 uvx --from actionlint-py actionlint -version"))
+
+    def test_agentbox_pg_ships_on_path(self):
+        self.assertIn("COPY --chmod=0755 agentbox-pg.sh /opt/agentbox/", self.text)
+        self.assertIn("ln -s /opt/agentbox/agentbox-pg.sh /usr/local/bin/agentbox-pg", self.final_runs)
+
+
+class PostgresImage(unittest.TestCase):
+    """PostgreSQL 16 from PGDG: pinned key, no cluster and no private key in the image."""
+
+    def setUp(self):
+        self.text = DOCKERFILE.read_text()
+        self.final = final_stage()
+        self.final_runs = " ".join(a for i, a in self.final if i == "RUN")
+
+    def test_the_pgdg_key_is_accepted_only_by_its_fingerprint(self):
+        self.assertIn("ARG PGDG_FINGERPRINT=B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8\n", self.text)
+        runs = " ".join(a for i, a in stage("pgdg") if i == "RUN")
+        self.assertIn("gpg --batch --with-colons --show-keys /tmp/pgdg.asc", runs)
+        self.assertIn('test "$fprs" = "$PGDG_FINGERPRINT"', runs)
+        self.assertLess(runs.index('test "$fprs"'), runs.index("gpg --batch --dearmor"))
+        self.assertIn("'Signed-By: /usr/share/keyrings/apt.postgresql.org.gpg'", runs)
+        self.assertIn("'Suites: trixie-pgdg' 'Components: main 16'", runs)
+
+    def test_only_the_keyring_and_the_source_reach_the_image(self):
+        copies = [a for i, a in self.final if i == "COPY" and "--from=pgdg" in a]
+        self.assertEqual(copies, [
+            "--from=pgdg /out/apt.postgresql.org.gpg /usr/share/keyrings/apt.postgresql.org.gpg",
+            "--from=pgdg /out/pgdg.sources /etc/apt/sources.list.d/pgdg.sources"])
+
+    def test_server_and_client_16_with_no_cluster_in_the_image(self):
+        runs = self.final_runs
+        self.assertRegex(runs, r"apt-get install[^&]*\bpostgresql-common postgresql-client-16\b")
+        server = runs.index("apt-get install -y --no-install-recommends postgresql-16 ")
+        # The server's postinst would make a cluster unless create_main_cluster is off by then.
+        self.assertLess(runs.index("postgresql-common postgresql-client-16"), runs.index("(create_main_cluster)"))
+        self.assertLess(runs.index("grep -qx 'create_main_cluster = false' /etc/postgresql-common/createcluster.conf"),
+                        server)
+        self.assertLess(server, runs.index("test ! -e /etc/postgresql/16/main"))
+
+    def test_no_snakeoil_key_ships(self):
+        self.assertIn("rm -f /etc/ssl/private/ssl-cert-snakeoil.key /etc/ssl/certs/ssl-cert-snakeoil.pem",
+                      self.final_runs)
+
+    def test_pg_dump_and_pg_restore_are_major_16(self):
+        # jarvis-voice's test_backup.py uses the host's only when they match the server's major.
+        self.assertIn("pg_dump --version | grep -q '(PostgreSQL) 16\\.'", self.final_runs)
+        self.assertIn("pg_restore --version | grep -q '(PostgreSQL) 16\\.'", self.final_runs)
+        self.assertIn("/usr/lib/postgresql/16/bin/postgres --version", self.final_runs)
+        self.assertIn("python3-pytest", self.final_runs)
+
+
 if __name__ == "__main__":
     unittest.main()
