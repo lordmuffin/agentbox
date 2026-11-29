@@ -1,0 +1,22 @@
+# agentbox-0 is never evicted: an eviction kills in-flight agent turns and the
+# herdr workspaces, and the local-path volume means it could only come back on
+# the same node anyway (docs/agentbox.md §Containment, §8).
+#
+# This BLOCKS `kubectl drain` of lxc-k3s2-agent-b: every eviction gets a 429 and
+# drain retries until its timeout. scripts/k3s-rolling-reboot/rolling-reboot.sh
+# drains with --timeout=120s and does not check the exit code, so on pve3's turn
+# it waits the full 120 s, carries on, and the CT reboot then kills the pod hard
+# (herdr workspaces lost; the entrypoint resumes plans when the node is back).
+# The script is deliberately unchanged. For a clean stop, before the run either
+#   kubectl -n agentbox scale statefulset agentbox --replicas=0   (then back to 1)
+# or delete the pod by hand after the drain starts, or run the script with
+# SKIP_DRAIN=1 for that host.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: agentbox
+spec:
+  maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: agentbox

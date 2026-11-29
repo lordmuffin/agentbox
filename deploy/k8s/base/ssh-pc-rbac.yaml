@@ -1,0 +1,52 @@
+# agentbox-ssh-pc: the PC's way to agentbox-0's sshd (docs/agentbox.md §herdr machine).
+# sshd listens on the pod's 127.0.0.1:2222 and nothing publishes it, so the PC's
+# ssh ProxyCommand (scripts/agentbox_ssh_proxy/proxy.py) runs
+# `kubectl port-forward pod/agentbox-0 :2222` with this account's token.
+#
+# It may `get` agentbox-0 (kubectl checks the pod is Running first) and `create`
+# pods/portforward on it, by name. Nothing else: no list or watch, no other pod,
+# no exec or attach (so the token alone is never a shell: a login still needs the
+# SSH key sshd accepts), no Secrets, no other namespace. A Role, never a
+# ClusterRole. Since Kubernetes 1.30 a port-forward, websocket or SPDY, is
+# authorized as `create` on pods/portforward, so `get` on it is not needed.
+#
+# One thing port-forward can't narrow: it reaches any port the pod listens on,
+# which is also tetherd's 7443 (mutual TLS, so useless without a client
+# certificate). The NetworkPolicy doesn't apply to it: the kubelet dials
+# localhost inside the pod's network namespace, never over the pod network.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agentbox-ssh-pc
+# No pod uses this account; nothing should mount its token by accident.
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agentbox-ssh-pc
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    resourceNames: ["agentbox-0"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods/portforward"]
+    resourceNames: ["agentbox-0"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agentbox-ssh-pc
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: agentbox-ssh-pc
+subjects:
+  - kind: ServiceAccount
+    name: agentbox-ssh-pc
+    namespace: agentbox
+# The account's long-lived token, Secret agentbox-ssh-pc-token, is not here: a tenant
+# may carry no core Secret (flux_tenant_lint rule `secret`). The platform keeps it in
+# namespace agentbox; its exact manifest is in deploy/PLATFORM-HANDOFF.md.

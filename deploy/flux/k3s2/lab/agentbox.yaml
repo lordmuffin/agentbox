@@ -1,0 +1,20 @@
+# The k3s2 agentbox instance on the lab channel: the same instance as ../live/, running
+# the build of the latest commit on main. Used once the platform stub for k3s2 follows
+# deploy/lab with flux_path ./deploy/flux/k3s2/lab (decision D1, after prod runs live).
+#
+# Same name as ../live/agentbox.yaml on purpose: switching channels changes this
+# object's spec.path and prunes nothing.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: agentbox
+spec:
+  serviceAccountName: flux-tenant
+  interval: 10m0s
+  timeout: 5m0s
+  path: ./deploy/k8s/agentbox-lab
+  prune: true
+  wait: false
+  sourceRef:
+    kind: GitRepository
+    name: flux-tenant

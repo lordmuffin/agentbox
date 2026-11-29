@@ -1,0 +1,17 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# k3s2, lab channel: the same instance as ../agentbox (namespace agentbox, the same
+# agentbox-0 and PVC), running the build of the latest commit on main instead of the
+# latest release. Applied by deploy/flux/k3s2/lab/ once the k3s2 stub follows deploy/lab
+# (decision D1: agentbox goes live on prod and keeps its lab channel on k3s2).
+#
+# Not a second instance in an agentbox-lab namespace: there is one agentbox on k3s2,
+# and it holds credentials (Forgejo token, the tether hub's keys) that a second copy
+# must not share. The only difference from ../agentbox is the image component.
+namespace: agentbox
+resources:
+  - ../base
+components:
+  - ../components/kubectl-readonly
+  - ../components/alerts
+  - ../components/image-lab

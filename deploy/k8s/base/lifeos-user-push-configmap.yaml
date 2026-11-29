@@ -1,0 +1,91 @@
+# The lifeos-user-push sidecar's script (docs/lifeos-user-backup.md §The push).
+# Mounted without subPath and re-read every round, so an edit here reaches the running
+# sidecar within a minute or two (kubelet sync) and never restarts agentbox-0.
+# Tested by tests/tdd/test_lifeos_user_push.py, which runs it against throwaway repos.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agentbox-lifeos-user-push
+data:
+  # /etc/passwd for the sidecar, mounted with subPath (a static file, so it is the one thing
+  # here that needs a restart to change). alpine/git has no entry for uid 1000, the owner of
+  # the home volume, and OpenSSH aborts with "No user exists for uid 1000" without one.
+  passwd: |
+    root:x:0:0:root:/root:/bin/sh
+    agent:x:1000:1000:agent:/home/agent:/bin/sh
+  push.sh: |
+    #!/bin/sh
+    # push.sh once   one round: commit ~/.config/LIFEOS/USER, push main, move the heartbeat
+    # push.sh loop   a round every PUSH_INTERVAL_SECONDS, each from a fresh read of this file
+    #
+    # Fast-forward only: a rejected push of main alarms and is never forced. The only force
+    # push is backup-heartbeat, a parentless empty-tree commit that carries no data, and it
+    # moves only after main pushed. The agent's ~/.gitconfig and the repo's hooks are not
+    # used: this runs with its own identity and no hooks. Never prints the key.
+    set -u
+    REPO=${LIFEOS_USER_DIR:-/home/agent/.config/LIFEOS/USER}
+    KEY_FILE=${KEY_FILE:-/run/secrets/agentbox/lifeos-user-push/key}
+    KNOWN_HOSTS=${KNOWN_HOSTS:-/run/secrets/agentbox/git-ssh-known-hosts/known_hosts}
+    RUNTIME_DIR=${RUNTIME_DIR:-/run/agentbox/lifeos-push}
+    NTFY_URL=${NTFY_URL-https://ntfy.apj.dev/infra_alerts}
+    INTERVAL=${PUSH_INTERVAL_SECONDS:-3600}
+
+    log() { echo "lifeos-user-push: $*"; }
+    alarm() {
+      log "FAIL: $*" >&2
+      [ -n "$NTFY_URL" ] && wget -q -O /dev/null --header "Title: lifeos-user push FAILED" \
+        --header "Priority: high" --header "Tags: warning" --post-data "$*" "$NTFY_URL" 2>/dev/null
+      return 1
+    }
+
+    once() {
+      if [ ! -s "$KEY_FILE" ]; then
+        log "push off: no key at $KEY_FILE (1Password item agentbox-lifeos-user-push)"
+        return 0
+      fi
+      [ -d "$REPO/.git" ] || { alarm "$REPO is not a git repo"; return 1; }
+      umask 077
+      mkdir -p "$RUNTIME_DIR"
+      cp "$KEY_FILE" "$RUNTIME_DIR/id" && chmod 600 "$RUNTIME_DIR/id"
+      export HOME="$RUNTIME_DIR" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+      export GIT_SSH_COMMAND="ssh -i $RUNTIME_DIR/id -o IdentitiesOnly=yes \
+    -o UserKnownHostsFile=$KNOWN_HOSTS -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15"
+      export GIT_AUTHOR_NAME=lifeos-push GIT_AUTHOR_EMAIL=lifeos-push@agentbox.invalid
+      export GIT_COMMITTER_NAME=lifeos-push GIT_COMMITTER_EMAIL=lifeos-push@agentbox.invalid
+      g() { git -C "$REPO" -c core.hooksPath=/dev/null -c commit.gpgSign=false "$@"; }
+
+      exec 9>"$RUNTIME_DIR/lock"
+      flock -n 9 || { log "skip: another round is running"; return 0; }
+      gitdir=$REPO/.git
+      for busy in index.lock MERGE_HEAD rebase-merge rebase-apply CHERRY_PICK_HEAD; do
+        if [ -e "$gitdir/$busy" ]; then log "skip: git is busy ($busy)"; return 0; fi
+      done
+      branch=$(g symbolic-ref -q --short HEAD)
+      [ "$branch" = main ] || { alarm "$REPO is on '${branch:-detached HEAD}', not main; nothing pushed"; return 1; }
+
+      g add -A || { alarm "git add failed"; return 1; }
+      if ! g diff --cached --quiet; then
+        g commit -q -m "chore: snapshot $(date -u +%Y-%m-%dT%H:%MZ)" || { alarm "git commit failed"; return 1; }
+        log "committed $(g rev-parse --short HEAD)"
+      fi
+      out=$(g push -q origin main 2>&1) || { alarm "push of main rejected: $(echo "$out" | tr '\n' ' ' | cut -c1-400)"; return 1; }
+
+      tree=$(g hash-object -w -t tree /dev/null)
+      hb=$(echo "heartbeat $(date -u +%Y-%m-%dT%H:%M:%SZ)" | g commit-tree "$tree") || { alarm "heartbeat commit failed"; return 1; }
+      out=$(g push -q -f origin "$hb:refs/heads/backup-heartbeat" 2>&1) || { alarm "heartbeat push failed: $(echo "$out" | tr '\n' ' ' | cut -c1-400)"; return 1; }
+      log "pushed main $(g rev-parse --short HEAD), heartbeat ${hb%"${hb#???????}"}"
+      rm -f "$RUNTIME_DIR/id"
+    }
+
+    case "${1:-}" in
+      once) once ;;
+      loop)
+        trap 'exit 0' TERM INT
+        # Let the agent container come up first.
+        sleep 60 & wait $!
+        while :; do
+          sh "$0" once
+          sleep "$INTERVAL" & wait $!
+        done ;;
+      *) echo "usage: $0 once|loop" >&2; exit 2 ;;
+    esac

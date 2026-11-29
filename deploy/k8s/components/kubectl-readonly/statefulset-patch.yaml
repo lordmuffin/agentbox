@@ -1,0 +1,37 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: agentbox
+spec:
+  template:
+    spec:
+      serviceAccountName: agentbox-reader
+      # Still false: the token is projected below, at its own path only.
+      automountServiceAccountToken: false
+      containers:
+        - name: agentbox
+          env:
+            - name: KUBECONFIG
+              value: /var/run/secrets/agentbox-reader/kubeconfig
+          volumeMounts:
+            - name: agentbox-reader
+              mountPath: /var/run/secrets/agentbox-reader
+              readOnly: true
+      volumes:
+        - name: agentbox-reader
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - configMap:
+                  name: agentbox-reader-kubeconfig
+                  items:
+                    - key: kubeconfig
+                      path: kubeconfig

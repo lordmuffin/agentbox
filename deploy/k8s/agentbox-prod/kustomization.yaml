@@ -1,0 +1,26 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# prod-k3s, live channel (decision D1: agentbox goes live on prod). Applied by
+# deploy/flux/prod/live/. The same objects and names as k3s2, so a restore or a move
+# between clusters is one PVC, with three differences, all in this directory:
+#   values.yaml  node selector, resources, storage class (cannot schedule until S1)
+#   egress.yaml  0.0.0.0/0 except the metadata IP, instead of k3s2's allowlist
+#   no kubectl-readonly (k3s2's API servers) and no alerts (prod has no PrometheusRule CRD)
+namespace: agentbox
+resources:
+  - ../base
+components:
+  - ../components/image-live
+patches:
+  - path: values.yaml
+    target:
+      group: apps
+      version: v1
+      kind: StatefulSet
+      name: agentbox
+  - path: egress.yaml
+    target:
+      group: networking.k8s.io
+      version: v1
+      kind: NetworkPolicy
+      name: agentbox-egress

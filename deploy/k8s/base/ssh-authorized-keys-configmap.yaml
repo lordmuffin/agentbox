@@ -1,0 +1,22 @@
+# The one public key agentbox-0's sshd accepts: andrew-gamingpc's, for herdr
+# (docs/agentbox.md §herdr machine). A public key, so a ConfigMap in git, where a
+# change is reviewed like any other.
+#
+# Mounted read-only at /etc/agentbox/ssh/authorized_keys (root-owned), the
+# AuthorizedKeysFile in lordmuffin/agentbox sshd_config, so an agent in the pod can't add a
+# key. sshd reads it on every login and the kubelet refreshes the mount within
+# about a minute of a change, so rotating the key needs no restart.
+#
+# Until a key line is added sshd runs and refuses every login (the entrypoint logs
+# "sshd: no public key ..."). Add exactly one line: the output of `ssh-add -L` for
+# the key the PC's ssh offers (docs/agentbox.md §herdr machine, Which key).
+# tests/tdd/test_agentbox.py allows one key at most, and no private key.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agentbox-ssh-authorized-keys
+data:
+  authorized_keys: |
+    # andrew-gamingpc's dedicated herdr key (~/.ssh/agentbox_ed25519, not in 1Password),
+    # SHA256:+5BmTiIRC+rqL/Kt+/tcugir8MEl1hRCZWlaKys88Ho.
+    ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBy4VKp5RBqOi8MvyyeI+pmQQpwfvtULGfAJhP2tfIUS andrew-gamingpc-herdr

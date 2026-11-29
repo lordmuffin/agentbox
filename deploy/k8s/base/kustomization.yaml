@@ -1,0 +1,29 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# agentbox: herdr + herd + Claude Code + tetherd in one pod (homelab-gitops docs/agentbox.md).
+# Every namespaced object, with no namespace set and no Namespace: the overlays set
+# `namespace: agentbox`, and the platform's tenant stub owns the Namespace
+# (homelab-gitops docs/flux-tenants.md). Moved from homelab-gitops apps/services/agentbox/
+# with names, labels, selectors, serviceName and volumeClaimTemplates unchanged, so the
+# tenant adopts the running agentbox-0 and its PVC home-agentbox-0 instead of replacing them.
+#
+# Not here, owned by the platform (deploy/PLATFORM-HANDOFF.md): the Namespace, the
+# PriorityClass agentbox, and the Secret agentbox-ssh-pc-token.
+#
+# No Ingress of its own, no Homepage tile and no Pocket ID client: the harness is
+# reached with `kubectl exec -it -n agentbox agentbox-0 -- herdr`, or from the PC's
+# herdr over SSH through `kubectl port-forward` (ssh-pc-rbac.yaml; sshd is on the
+# pod's loopback only). tetherd's proxy listener is published by homelab-gitops
+# apps/services/tether/ (tether.apj.dev).
+resources:
+  - onepassworditems.yaml
+  - onepassworditem-litellm-proxy-key.yaml
+  - onepassworditem-netbird-setup-key.yaml
+  - ssh-authorized-keys-configmap.yaml
+  - git-ssh-known-hosts-configmap.yaml
+  - lifeos-user-push-configmap.yaml
+  - ssh-pc-rbac.yaml
+  - statefulset.yaml
+  - service.yaml
+  - networkpolicy.yaml
+  - pdb.yaml

@@ -1,0 +1,236 @@
+# agentbox's network containment (docs/agentbox.md §Containment, §7 Egress).
+# k3s2 enforces plain networking.k8s.io/v1 through kube-router: no Cilium, so no
+# FQDN rules, and no egress proxy. Everything is denied both ways, then:
+#
+#   egress  DNS          kube-system pods k8s-app=kube-dns, 53 UDP+TCP
+#   egress  Anthropic    160.79.104.0/23, 153.61.224.0/22 :443
+#                        api.anthropic.com, claude.ai, claude.com,
+#                        platform.claude.com, mcp-proxy.anthropic.com
+#                        (Anthropic's published ranges,
+#                        https://platform.claude.com/docs/en/api/ip-addresses)
+#   egress  Go modules   142.250.0.0/15, 172.253.0.0/16, 74.125.0.0/16 :443 (Google
+#                        anycast; Google's own blocks in https://www.gstatic.com/ipranges/goog.json)
+#                        proxy.golang.org, sum.golang.org, storage.googleapis.com.
+#                        Their front ends also answer from the Google APIs blocks below.
+#                        IPv4 only: the pod has no IPv6 route, so AAAA answers fail fast
+#   egress  npm          104.16.0.0/13 :443 (Cloudflare anycast) registry.npmjs.org
+#   egress  GitHub       140.82.112.0/20, 143.55.64.0/20, 192.30.252.0/22,
+#                        185.199.108.0/22 :443 (GitHub's own blocks, AS36459;
+#                        https://api.github.com/meta "web"/"git"/"api")
+#                        github.com, api.github.com, codeload.github.com,
+#                        raw.githubusercontent.com, objects.githubusercontent.com,
+#                        release-assets.githubusercontent.com
+#                        (herdr plugin install, git clone/fetch over HTTPS)
+#   egress  Google APIs  172.217.0.0/16, 173.194.0.0/16, 192.178.0.0/15 :443
+#                        (Google's own blocks; NOT inside 142.250.0.0/15 above)
+#                        oauth2.googleapis.com, accounts.google.com,
+#                        www.googleapis.com, cloudcode-pa.googleapis.com,
+#                        generativelanguage.googleapis.com (gemini-cli login + API).
+#                        IPv4 only: no IPv6 block is allowed, so AAAA answers time out
+#   egress  Antigravity   34.111.134.1/32 :443 (Google Cloud global LB)
+#                        antigravity.google (Antigravity CLI installer, replaces
+#                        Gemini CLI), plus 34.143.72.0/21 :443 (Cloud Run front
+#                        ends) for antigravity-cli-auto-updater-974169037036.
+#                        us-central1.run.app, where install.sh and the CLI's
+#                        self-update fetch the binary. Any googleapis.com hosts it calls are
+#                        covered by the Google APIs blocks above.
+#   egress  Forgejo upstream 188.40.16.47/32, 217.197.84.140/32 :443
+#                        forgejo.org, code.forgejo.org, data.forgejo.org (all
+#                        failover.forgejo.org) and codeberg.org: release notes,
+#                        the Helm chart (oci://code.forgejo.org/forgejo-helm) and
+#                        image digests for Forgejo upgrades (docs/forgejo.md §Upgrade)
+#   egress  superlogical     64.239.109.1/32, 64.239.123.1/32, 64.239.109.65/32,
+#                        64.239.109.193/32 :443
+#                        www.superlogical.com, superlogical.com: Rex's docs
+#                        (superlogical.com/rex/docs), read for tether competitive research
+#   egress  git.apj.dev      traefik namespace pods :8443 (websecure target)
+#   egress  pocket-id.apj.dev traefik namespace pods :8444 (headscale-tls target of the
+#                        traefik-headscale-public LB, 192.168.10.22): tetherd's app
+#                        sign-in fetches Pocket ID's OIDC discovery and keys
+#   (NetBird, agentbox >= 0.3.46: no rule of its own. netbird.apj.dev is the same
+#                        Traefik headscale-tls entrypoint as pocket-id, so the :8444 rule
+#                        below carries management, signal and the websocket relay. Direct
+#                        WireGuard/STUN UDP is NOT allowed: peers use the relay.)
+#   egress  git-ssh.apj.dev  forgejo namespace pods :2222 (ssh target)
+#   egress  Loki             observability loki gateway pods :8080
+#   ingress tetherd proxy    traefik namespace -> :7443
+#
+# Resolved 2026-11-08 (GitHub 2026-11-14, Google APIs 2026-11-16, Forgejo 2026-11-24, Go modules 2026-11-24, superlogical 2026-11-28). The CIDRs DRIFT: Anthropic's are published as stable, but
+# the Google and Cloudflare blocks are anycast and can move at any time. When
+# `claude`, `go mod download` or `npm install` suddenly gets "connection refused"
+# (kube-router rejects rather than drops), re-resolve and compare, e.g.
+#   dig +short api.anthropic.com proxy.golang.org sum.golang.org registry.npmjs.org
+#   dig +short github.com api.github.com codeload.github.com raw.githubusercontent.com
+#   dig +short oauth2.googleapis.com accounts.google.com www.googleapis.com cloudcode-pa.googleapis.com
+# then update the blocks here, the table in docs/agentbox.md §7 and
+# §Decisions egress-cidrs together (tests/tdd/test_agentbox.py checks they agree).
+#
+# kube-router matches AFTER kube-proxy's DNAT, so in-cluster rules name the
+# backend pods and their target ports, never a LoadBalancer VIP (192.168.10.20,
+# .27) or a Service port: those would never match. The two wide anycast blocks
+# admit much of Google and Cloudflare on 443; the containment that matters is
+# that the LAN, every other in-cluster service and every other port are denied.
+# traefik:8443 admits every hostname Traefik serves, not only git.apj.dev (§7).
+#
+# The API servers (6443) are reachable only with the opt-in kubectl overlay,
+# which adds the agentbox-apiserver policy (../agentbox-kubectl-readonly/).
+# ghcr.io is not needed: the kubelet pulls the image, not the pod.
+#
+# Known gap (docs/plans/private-agents/zone-probes.md): egress is open for ~0.3 s
+# at pod start on every node but andrew-gamingpc. Containment, not a boundary.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agentbox-egress
+spec:
+  podSelector:
+    matchLabels:
+      app: agentbox
+  policyTypes: [Egress]
+  egress:
+    # Claude Code / Anthropic.
+    - to:
+        - ipBlock: {cidr: 160.79.104.0/23}
+        - ipBlock: {cidr: 153.61.224.0/22}
+      ports:
+        - {protocol: TCP, port: 443}
+    # proxy.golang.org, sum.golang.org (and the storage.googleapis.com redirects).
+    # Google's anycast moves them between its blocks: proxy.golang.org answered
+    # from 172.253.133.141 and storage.googleapis.com from 74.125.129.207 on
+    # 2026-11-24, both outside 142.250.0.0/15.
+    - to:
+        - ipBlock: {cidr: 142.250.0.0/15}
+        - ipBlock: {cidr: 172.253.0.0/16}
+        - ipBlock: {cidr: 74.125.0.0/16}
+      ports:
+        - {protocol: TCP, port: 443}
+    # registry.npmjs.org.
+    - to:
+        - ipBlock: {cidr: 104.16.0.0/13}
+      ports:
+        - {protocol: TCP, port: 443}
+    # GitHub: github.com, api/codeload (140.82.112.0/20 today), the
+    # *.githubusercontent.com hosts (185.199.108.0/22, GitHub's own, served via
+    # Fastly), and GitHub's other two web/git blocks, which github.com moves
+    # between. HTTPS only: no SSH to github.com.
+    - to:
+        - ipBlock: {cidr: 140.82.112.0/20}
+        - ipBlock: {cidr: 143.55.64.0/20}
+        - ipBlock: {cidr: 192.30.252.0/22}
+        - ipBlock: {cidr: 185.199.108.0/22}
+      ports:
+        - {protocol: TCP, port: 443}
+    # Google APIs for gemini-cli: OAuth (accounts.google.com, oauth2.googleapis.com)
+    # and its API calls. These resolve outside 142.250.0.0/15. IPv4 only.
+    - to:
+        - ipBlock: {cidr: 172.217.0.0/16}
+        - ipBlock: {cidr: 173.194.0.0/16}
+        - ipBlock: {cidr: 192.178.0.0/15}
+      ports:
+        - {protocol: TCP, port: 443}
+    # antigravity.google (install.sh, product pages), one Google Cloud LB address,
+    # and the Cloud Run host the binary and its self-updates come from.
+    - to:
+        - ipBlock: {cidr: 34.111.134.1/32}
+        - ipBlock: {cidr: 34.143.72.0/21}
+      ports:
+        - {protocol: TCP, port: 443}
+    # Forgejo upstream, for upgrades: forgejo.org, code.forgejo.org (chart OCI and
+    # container registry) and data.forgejo.org share one Hetzner address;
+    # codeberg.org (source, release pages, API) is its own. Single hosts, /32.
+    - to:
+        - ipBlock: {cidr: 188.40.16.47/32}
+        - ipBlock: {cidr: 217.197.84.140/32}
+      ports:
+        - {protocol: TCP, port: 443}
+    # superlogical.com (Rex's docs, read-only research). www resolves to two
+    # addresses, the apex to two more; single hosts, /32.
+    - to:
+        - ipBlock: {cidr: 64.239.109.1/32}
+        - ipBlock: {cidr: 64.239.123.1/32}
+        - ipBlock: {cidr: 64.239.109.65/32}
+        - ipBlock: {cidr: 64.239.109.193/32}
+      ports:
+        - {protocol: TCP, port: 443}
+    # git.apj.dev over HTTPS (git, fj, herd's PR checks), via Traefik.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+      ports:
+        - {protocol: TCP, port: 8443}
+    # pocket-id.apj.dev for tetherd's Android app sign-in (OIDC discovery and JWKS).
+    # It resolves to the traefik-headscale-public LB (192.168.10.22), whose 443
+    # targets Traefik's headscale-tls entrypoint, 8444, not websecure 8443.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+      ports:
+        - {protocol: TCP, port: 8444}
+    # git-ssh.apj.dev (forgejo/forgejo-ssh LB, 22 -> ssh 2222).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: forgejo
+      ports:
+        - {protocol: TCP, port: 2222}
+    # tetherd's audit log to loki-gateway (Service 80 -> http-metrics 8080).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: loki
+              app.kubernetes.io/component: gateway
+      ports:
+        - {protocol: TCP, port: 8080}
+---
+# tetherd's proxy listener, mutual TLS. Only Traefik may connect: the tether
+# route (apps/services/tether/) dials the agentbox ClusterIP, and kube-router
+# matches after the DNAT, so this rule sees a traefik pod on 7443.
+# Kubelet probes are not subject to policy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agentbox-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app: agentbox
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+      ports:
+        - {protocol: TCP, port: 7443}

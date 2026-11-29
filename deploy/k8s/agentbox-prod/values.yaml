@@ -1,0 +1,47 @@
+# THE prod knobs, in one place: where agentbox-0 runs on prod-k3s, how big it is, and
+# where its home lives. JSON patch operations on the base StatefulSet.
+#
+# IT CANNOT SCHEDULE YET, on purpose. The prod nodes are cpx21 (3 vCPU / 4 GB) since
+# 2026-11-26, and agentbox needs 8Gi requested and 14Gi as a limit (homelab-gitops
+# docs/flux-tenants.md D2, docs/prod-cluster.md). The node selector names a label no
+# prod node carries yet, so the pod stays Pending rather than land on a node it would
+# starve. Stream S1 (Hostinger capacity) adds the node; give it this label then:
+#   kubectl label node <node> homelab.apj.dev/agentbox=true
+# and revisit every value below against what S1 buys (deploy/PLATFORM-HANDOFF.md §Prod).
+#
+# The k3s2 values (node lxc-k3s2-agent-b, local-path, 500m/8Gi to 4/14Gi) are the base's
+# and are not changed here.
+
+# --- Placement --------------------------------------------------------------------------
+# The node S1 provides. Replaces k3s2's kubernetes.io/hostname: lxc-k3s2-agent-b.
+- op: replace
+  path: /spec/template/spec/nodeSelector
+  value:
+    homelab.apj.dev/agentbox: "true"
+# homelab.apj.dev/critical-stateful is k3s2's allowlist (homelab-gitops
+# docs/node-scheduling.md); prod has no such list, so the selector above is the rule.
+- op: remove
+  path: /spec/template/spec/affinity
+
+# --- Resources --------------------------------------------------------------------------
+# Today's k3s2 sizing (8Gi request, 14Gi limit since homelab-gitops PR #1024): on k3s2
+# over 24h it averaged 6.6 GiB, peaked at 13.7 GiB and used 1.2 cores (2.6 p95, 3.8
+# peak). Lower these only with evidence; the memory limit is what an OOM kill hits.
+- op: replace
+  path: /spec/template/spec/containers/0/resources
+  value:
+    requests:
+      cpu: 500m
+      memory: 8Gi
+    limits:
+      cpu: "4"
+      memory: 14Gi
+
+# --- Storage ----------------------------------------------------------------------------
+# Hetzner Cloud volumes (homelab-gitops apps/prod/hcloud-csi, the cluster default class).
+# hcloud-volumes attaches only to Hetzner nodes: if S1's node is not a Hetzner server,
+# this must change with it. The claim size stays 80Gi (Velero's volume-policy-local skips
+# 100Gi and up; prod has no Velero yet).
+- op: replace
+  path: /spec/volumeClaimTemplates/0/spec/storageClassName
+  value: hcloud-volumes

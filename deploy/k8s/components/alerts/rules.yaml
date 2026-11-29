@@ -1,0 +1,63 @@
+# agentbox (deploy/k8s/, homelab-gitops docs/agentbox.md §Alerts). Labelled
+# `notify: ntfy` so a person hears, and `jev: "true"` so Jev triages too.
+#
+# AgentboxRestarting: the entrypoint resumes herd plans after each restart, so a
+# crash loop also replays agent turns. kube-state-metrics' counter resets when the
+# pod is deleted and recreated, so a restart that way does not count here.
+#
+# AgentboxVolumeFilling: on local-path, kubelet_volume_stats_* describe the NODE's
+# rootfs, not the 80Gi claim (docs/agentbox.md §10: homelable's 5Gi claim reports
+# agent-b's 140 GiB). local-path does not enforce the claim size, so the node disk
+# is the limit that matters, and the alert says so. There is no per-directory metric.
+#
+# Moved from homelab-gitops apps/observability/agentbox-alerts/, where it lived in
+# namespace observability. Here the overlay puts it in agentbox: kube-prometheus-stack
+# keeps the chart's default rule selection (any namespace, label release:
+# kube-prometheus-stack), so Prometheus still loads it. k3s2 only: prod runs no
+# prometheus-operator and has no PrometheusRule CRD.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: agentbox-alerts
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: agentbox
+      rules:
+        - alert: AgentboxRestarting
+          expr: >-
+            increase(kube_pod_container_status_restarts_total{namespace="agentbox"}[1h]) > 2
+          labels:
+            severity: warning
+            jev: "true"
+            notify: ntfy
+          annotations:
+            summary: >-
+              agentbox container {{ $labels.container }} in {{ $labels.pod }} restarted
+              {{ $value | humanize }} times in the last hour
+            description: >-
+              kubectl -n agentbox logs {{ $labels.pod }} --previous shows why the last run
+              died; kubectl -n agentbox describe pod {{ $labels.pod }} shows OOMKilled (limit
+              10Gi) or a failed secret mount. Each restart resumes herd plans
+              (docs/agentbox.md §Entrypoint), so a loop replays agent turns: scale the
+              StatefulSet to 0 if it does not settle.
+        - alert: AgentboxVolumeFilling
+          expr: >-
+            kubelet_volume_stats_used_bytes{namespace="agentbox", persistentvolumeclaim="home-agentbox-0"}
+            / kubelet_volume_stats_capacity_bytes{namespace="agentbox", persistentvolumeclaim="home-agentbox-0"}
+            > 0.8
+          for: 15m
+          labels:
+            severity: warning
+            jev: "true"
+            notify: ntfy
+          annotations:
+            summary: >-
+              agentbox node disk ({{ $labels.node }}, holding home-agentbox-0) is
+              {{ $value | humanizePercentage }} full
+            description: >-
+              home-agentbox-0 is local-path, so this is the node's whole rootfs, shared with
+              every other pod on it, not the 80Gi claim. Find what grew: kubectl -n agentbox
+              exec agentbox-0 -- du -xsh /home/agent/* (old worktrees under ~/git/wt are the
+              usual suspect), and check the node's other local-path volumes.
