@@ -1,0 +1,562 @@
+# agentbox: the coding-agent harness (herdr, herd, Claude Code, tetherd) in one
+# pod. docs/agentbox.md §Workload. The entrypoint (lordmuffin/agentbox entrypoint.sh)
+# resumes herd plans from the home volume after a restart; processes do not
+# survive one.
+#
+#   - One replica. A StatefulSet never runs two agentbox-0s, and herdr, tetherd's
+#     SQLite and every worktree assume a single writer.
+#   - Home is a local-path volume, not freenas-nfs-csi: SQLite and git's locks
+#     misbehave on NFS. It ties the pod to one node, so the node is named here
+#     too (docs/agentbox.md §Decisions, node), inside the critical-stateful
+#     allowlist (docs/node-scheduling.md). If that node or pve3 is down,
+#     agentbox is down until it is back; recovery elsewhere is a Velero restore.
+#   - Under 100Gi, or Velero's volume-policy-local skips the volume.
+#   - No API token unless ../agentbox-kubectl-readonly is enabled.
+#   - sshd (for the PC's herdr) listens on 127.0.0.1:2222 only, so it has no
+#     containerPort and no Service port: the PC reaches it with `kubectl
+#     port-forward` (ssh-pc-rbac.yaml). Its host key lives on the home volume.
+#   - tetherd's proxy listener serves tether.apj.dev and tether.lab.apj.dev
+#     (apps/services/tether/) with a server certificate from cert-manager
+#     (tetherd-server-tls, reflected from traefik). tetherd loads it once at
+#     start, so Reloader restarts the pod when it renews (every ~5 years).
+#
+# The image below is the last release, and what a channel overlay starts from. What a
+# cluster actually runs is the channel's pin in deploy/k8s/components/image-{live,lab}/,
+# which CI moves on the deploy branches (deploy/README.md §Release flow). Never bump it
+# by hand on a deploy branch.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: agentbox
+  labels:
+    app: agentbox
+  annotations:
+    # Only this Secret, not reloader.stakater.com/auto: auto would also restart
+    # the pod (killing in-flight agent turns) on every 1Password rotation.
+    # Reloader's change is a pod-template edit, so the StatefulSet controller
+    # replaces the pod itself; that is not an eviction, so the PDB
+    # (maxUnavailable 0) does not block it. reloadOnCreate is on, so the pod
+    # also restarts when the Secret first appears.
+    secret.reloader.stakater.com/reload: tetherd-server-tls
+spec:
+  replicas: 1
+  serviceName: agentbox
+  selector:
+    matchLabels:
+      app: agentbox
+  template:
+    metadata:
+      labels:
+        app: agentbox
+      annotations:
+        # Velero backs up every pod volume by default (defaultVolumesToFsBackup).
+        # These are scratch: build caches, /tmp and the in-memory secret copies.
+        backup.velero.io/backup-volumes-excludes: cache,tmp,runtime
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # The entrypoint gives its children AGENTBOX_STOP_TIMEOUT (100 s) to stop
+      # cleanly: ^C herd, Esc the agents, stop tetherd, `herdr server stop`.
+      terminationGracePeriodSeconds: 120
+      # Above default workloads under node memory pressure; never preempts (priorityclass.yaml).
+      priorityClassName: agentbox
+      nodeSelector:
+        kubernetes.io/hostname: lxc-k3s2-agent-b
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: homelab.apj.dev/critical-stateful
+                    operator: In
+                    values:
+                      - "true"
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      # The package is private. The kubelet pulls with this dockerconfigjson Secret
+      # (onepassworditems.yaml), not through Harbor: git.apj.dev has no mirror entry.
+      imagePullSecrets:
+        - name: agentbox-registry-pull
+      initContainers:
+        # lifeos-user-push (docs/lifeos-user-backup.md §The push): a native sidecar
+        # (restartPolicy Always) that commits ~/.config/LIFEOS/USER hourly, pushes main
+        # fast-forward only and moves backup-heartbeat, which the lifeos-backup freshness
+        # check reads. It has its own write deploy key on lifeos-user only, never the
+        # agent's broad agentbox SSH key. Without the item it logs "push off" and idles.
+        - name: lifeos-user-push
+          image: alpine/git:v2.54.0
+          restartPolicy: Always
+          command: ["/bin/sh", "/opt/lifeos-user-push/push.sh", "loop"]
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: home
+              mountPath: /home/agent
+            - name: runtime
+              mountPath: /run/agentbox
+            - name: lifeos-user-push-script
+              mountPath: /opt/lifeos-user-push
+              readOnly: true
+            # alpine/git has no passwd entry for uid 1000 and ssh refuses to run without one.
+            - name: lifeos-user-push-script
+              mountPath: /etc/passwd
+              subPath: passwd
+              readOnly: true
+            - name: lifeos-user-push-key
+              mountPath: /run/secrets/agentbox/lifeos-user-push
+              readOnly: true
+            - name: git-ssh-known-hosts
+              mountPath: /run/secrets/agentbox/git-ssh-known-hosts
+              readOnly: true
+      containers:
+        - name: agentbox
+          image: git.apj.dev/lordmuffin/agentbox:v0.3.65@sha256:13a8bb7ccfd4fd01ea47482e816e7b7bbaaead6dd6c0a4482858e8a28571aaf3
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: https
+              containerPort: 7443
+              protocol: TCP
+          # Without this, the StatefulSet controller (no probe = always Ready)
+          # adds the pod to the agentbox Service's endpoints the instant the
+          # container starts, before the entrypoint has tetherd's proxy
+          # listener bound -- every release's pod replacement 502s on
+          # tether.apj.dev/tether.lab.apj.dev until the listener opens. A TCP
+          # probe is enough: we only need "something is listening on 7443", not
+          # a full mTLS handshake (which the probe can't present anyway,
+          # tetherd requires a client certificate on every connection).
+          readinessProbe:
+            tcpSocket:
+              port: https
+            periodSeconds: 2
+            failureThreshold: 3
+          env:
+            # Cap the biggest memory consumers so a few concurrent sessions,
+            # builds and test runs cannot OOM-kill the whole container
+            # (docs/agentbox.md §Resources). Bound V8 heap per node process
+            # and Go build parallelism. `node --test` concurrency has no env
+            # knob: pass --test-concurrency=2 where it is invoked.
+            - name: NODE_OPTIONS
+              value: --max-old-space-size=3072
+            - name: GOMAXPROCS
+              value: "2"
+            # -mod=mod: never a direct VCS fetch, egress allows only the module proxy.
+            # One GOFLAGS only. homelab-gitops listed it twice (-p=2 here, -mod=mod
+            # further down); the kubectl-readonly patch's merge kept one entry, here,
+            # with the later value, so -p=2 never reached the pod. This is that result.
+            # A duplicate env name also fails Flux's server-side apply, which prod (no
+            # kubectl-readonly patch) would hit. Adding -p=2 back is a behaviour change.
+            - name: GOFLAGS
+              value: -mod=mod
+            # Local time for sessions, logs and cron-style tooling. The pod
+            # takes its clock from the node but its zone from the container;
+            # the image ships tzdata, so TZ alone is enough.
+            - name: TZ
+              value: America/Chicago
+            # tetherd's --proxy-addr is $POD_IP:7443, set by the entrypoint
+            # (tetherd refuses 0.0.0.0, :: and hostnames). Traefik checks
+            # tetherd's certificate for the name "tetherd", not the IP, so a
+            # new pod IP is fine.
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            # tetherd's proxy listener: server pair and client CA, all from the
+            # reflected tetherd-server-tls Secret. With both cert and key present
+            # tetherd uses them and never generates its own. Without the Secret
+            # (optional volume) there is no CA file and the entrypoint leaves
+            # the listener off.
+            - name: TETHER_PROXY_CERT
+              value: /run/secrets/agentbox/tetherd-server/tls.crt
+            - name: TETHER_PROXY_KEY
+              value: /run/secrets/agentbox/tetherd-server/tls.key
+            - name: TETHER_PROXY_CLIENT_CA
+              value: /run/secrets/agentbox/tetherd-server/ca.crt
+            # The real gate after Pocket ID: the logins (X-Forwarded-User from
+            # forward-auth) tetherd admits on the proxy listener; empty refuses
+            # everyone. The PC's value, still to be checked against tetherd's
+            # "request refused ... login=" log line (docs/tether-proxy.md).
+            - name: TETHER_ALLOWED_USERS
+              value: dorkmeisterx69@gmail.com
+            # Next-step suggestions for the PWA's Chat composer: transcript
+            # excerpts go to litellm-proxy, through Traefik (the egress rule for
+            # traefik:8443 already admits it). The key is agentbox's own caller
+            # key (onepassworditem-litellm-proxy-key.yaml), a file, never env.
+            # tetherd refuses a group-readable key file, so the entrypoint
+            # swaps this path for a 0600 copy in AGENTBOX_RUNTIME_DIR, or turns
+            # suggestions off when the item doesn't exist yet.
+            - name: TETHER_SUGGEST_URL
+              value: https://litellm-proxy.lab.apj.dev
+            # Default LiteLLM endpoint for the "LiteLLM (local models)" agent in
+            # the New session dialog (else: "litellm is not configured").
+            - name: TETHER_LITELLM_URL
+              value: https://litellm-proxy.lab.apj.dev
+            - name: TETHER_SUGGEST_MODEL
+              value: qwen3.8-flash-next
+            - name: TETHER_SUGGEST_KEY_FILE
+              value: /run/secrets/agentbox/litellm-proxy-key/password
+            # Approvals reach the phone by Web Push (UnifiedPush through ntfy.apj.dev,
+            # which egress reaches through traefik:8443), not Home Assistant: no
+            # TETHER_HA_* here, and no HA token mounted. Needs a tetherd with
+            # --notify (lordmuffin/tether feat/drop-home-assistant, push-reliability), so
+            # v0.3.0 and no earlier image. The subject is a URL, so no email is in git.
+            - name: TETHER_NOTIFY
+              value: webpush
+            - name: TETHER_WEBPUSH_SUBJECT
+              value: https://tether-app.apj.dev
+            # The VAPID private key (PKCS#8 PEM), its own, never the PC's: a new key
+            # drops every registered device. tetherd wants it 0600, so the entrypoint
+            # swaps this path for a 0600 copy in AGENTBOX_RUNTIME_DIR; with no Secret
+            # it unsets it and tetherd makes a key on the home volume instead
+            # (docs/tether-proxy.md §Web Push). The phone registers with THIS tetherd.
+            - name: TETHER_WEBPUSH_KEY
+              value: /run/secrets/agentbox/tether-vapid/key
+            # Android app sign-in (tether docs/mobile-signin.md), on tether-app.apj.dev:
+            # Pocket ID's public client "Tether Android" (spec/apps.yaml), the PC's values.
+            # tetherd needs all three --app-* settings or none; the entrypoint copies the
+            # session key to 0600 and turns sign-in off if anything is missing.
+            - name: TETHER_APP_OIDC_ISSUER
+              value: https://pocket-id.apj.dev
+            - name: TETHER_APP_OIDC_CLIENT_ID
+              value: e24e4b0e-59ff-4604-89b6-5203ad010b98
+            - name: TETHER_APP_SESSION_KEY_FILE
+              value: /run/secrets/agentbox/tether-app-session/key
+            # Multi-tenant hub (tether docs/multi-tenant.md): tetherd signs people in itself,
+            # so tether.apj.dev has no forward-auth (apps/services/tether/ingress*.yaml) and the
+            # two must change together. The entrypoint (agentbox >= 0.3.44, whose tetherd is the first
+            # to read this variable) copies the 32-byte
+            # seal key to 0600 and defaults TETHER_COMPUTERS_DIR to the home volume; with no
+            # key it logs "tetherd multi-tenancy off" and starts single, which answers every
+            # browser 403 on a host without forward-auth.
+            - name: TETHER_TENANCY
+              value: multi
+            # Federation hub (tether docs/federation.md): the PC's tetherd is a
+            # satellite that hands its approvals to this tetherd, so the phone (registered
+            # only here) can answer them. name=file, one per satellite; the name must equal
+            # the PC's TETHER_SATELLITE_NAME. The satellite calls tether-app.apj.dev's
+            # /v1/federation/* (HMAC-signed, no forward-auth). The entrypoint (agentbox >=
+            # 0.3.6) swaps each file for a 0600 copy in AGENTBOX_RUNTIME_DIR and drops a
+            # satellite whose secret is missing or unusable, logging why; with none left it
+            # unsets this and tetherd starts as no hub. No TETHER_HUB_* here: tetherd
+            # refuses hub and satellite settings together.
+            - name: TETHER_SATELLITES
+              value: andrew-gamingpc=/run/secrets/agentbox/tether-satellites/andrew-gamingpc/secret
+            # Ticket-to-merge pipeline (tether docs/tsf.md; docs/agentbox.md §TSF): Forgejo's
+            # signed webhook (POST tether-app.apj.dev/v1/ingress/events/forgejo) -> classifier ->
+            # worktree -> build -> tests -> one phone approval. Needs agentbox >= 0.3.60, whose
+            # entrypoint makes 0600 copies of both secret files (tetherd exits on the 0440
+            # mounts) and turns TSF off when the webhook secret is missing, the classifier off
+            # when its key is. TETHER_TSF_ALLOW_MERGE is deliberately UNSET: an approval means
+            # "ready for review" and the branch and worktree are kept; nothing merges or pushes.
+            - name: TETHER_TSF
+              value: "1"
+            - name: TETHER_INGRESS_SECRET_FILE
+              value: /run/secrets/agentbox/tether-ingress/secret
+            # Same litellm-proxy and caller key as suggestions (Traefik, traefik:8443 egress).
+            - name: TETHER_TSF_CLASSIFIER_URL
+              value: https://litellm-proxy.lab.apj.dev
+            - name: TETHER_TSF_CLASSIFIER_MODEL
+              value: qwen3.8-flash-next
+            - name: TETHER_TSF_CLASSIFIER_KEY_FILE
+              value: /run/secrets/agentbox/litellm-proxy-key/password
+            # qwen3.8-flash-next took ~25 s per classification, warm (2026-11-28), so the
+            # 15 s default rejected every event ("tsf: classifier timed out"). tetherd
+            # classifies on a detached context, so Forgejo's own 5 s delivery timeout only
+            # marks the delivery timed out in its log; the event is still handled.
+            - name: TETHER_TSF_CLASSIFIER_TIMEOUT
+              value: 60s
+            # Every lordmuffin repo on git.apj.dev, each to its main checkout on the home
+            # volume. harness, restore-probe and scripts have no checkout yet: their runs
+            # fail at the worktree step until they are cloned to ~/git/<name>.
+            - name: TETHER_TSF_REPOS
+              value: >-
+                lordmuffin/Notes=/home/agent/git/Notes,lordmuffin/agentbox=/home/agent/git/agentbox,lordmuffin/harness=/home/agent/git/harness,lordmuffin/herd=/home/agent/git/herd,lordmuffin/homelab-gitops=/home/agent/git/homelab-gitops,lordmuffin/jarvis-voice=/home/agent/git/jarvis-voice,lordmuffin/restore-probe=/home/agent/git/restore-probe,lordmuffin/scripts=/home/agent/git/scripts,lordmuffin/tether=/home/agent/git/tether
+            # JSON argv, no shell of tetherd's: sh only redirects the prompt file (event text
+            # as delimited data) to headless Claude's stdin, so webhook text is never parsed by
+            # a shell. Claude may edit files and run git, make, go and npm; it must commit.
+            # It runs as a block with PATH and HOME only, so it uses ~/.claude's login.
+            - name: TETHER_TSF_BUILD_CMD
+              value: >-
+                ["sh","-c","exec claude -p --permission-mode acceptEdits --allowedTools 'Bash(git:*)' 'Bash(make:*)' 'Bash(go:*)' 'Bash(npm:*)' < \"$1\"","tsf-build","{prompt_file}"]
+            - name: AGENTBOX_STOP_TIMEOUT
+              value: "100"
+            # Private 0600 copies of the secret files (tetherd refuses a
+            # group-readable one), in memory, never on the PVC.
+            - name: AGENTBOX_RUNTIME_DIR
+              value: /run/agentbox/runtime
+            # Go and npm caches on an emptyDir, off the PVC and out of backups.
+            - name: GOCACHE
+              value: /var/cache/agentbox/go-build
+            - name: GOMODCACHE
+              value: /var/cache/agentbox/go-mod
+            - name: npm_config_cache
+              value: /var/cache/agentbox/npm
+            # (GOFLAGS -mod=mod is set once, above.)
+            # /usr/local is root-owned; `npm i -g` goes to the home volume.
+            - name: NPM_CONFIG_PREFIX
+              value: /home/agent/.local
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: home
+              mountPath: /home/agent
+            - name: cache
+              mountPath: /var/cache/agentbox
+            - name: tmp
+              mountPath: /tmp
+            - name: runtime
+              mountPath: /run/agentbox
+            - name: tetherd-server
+              mountPath: /run/secrets/agentbox/tetherd-server
+              readOnly: true
+            - name: tether-hmac
+              mountPath: /run/secrets/agentbox/tether-hmac
+              readOnly: true
+            - name: tether-vapid
+              mountPath: /run/secrets/agentbox/tether-vapid
+              readOnly: true
+            - name: tether-app-session
+              mountPath: /run/secrets/agentbox/tether-app-session
+              readOnly: true
+            - name: tether-seal
+              mountPath: /run/secrets/agentbox/tether-seal
+              readOnly: true
+            - name: tether-satellite-andrew-gamingpc
+              mountPath: /run/secrets/agentbox/tether-satellites/andrew-gamingpc
+              readOnly: true
+            - name: tether-ingress
+              mountPath: /run/secrets/agentbox/tether-ingress
+              readOnly: true
+            - name: forgejo-token
+              mountPath: /run/secrets/agentbox/forgejo-token
+              readOnly: true
+            # git over SSH: the entrypoint (agentbox >= 0.3.10) installs these two into
+            # ~/.ssh (key at 0600, known_hosts pinned). An older image ignores both.
+            - name: git-ssh
+              mountPath: /run/secrets/agentbox/git-ssh
+              readOnly: true
+            - name: git-ssh-known-hosts
+              mountPath: /run/secrets/agentbox/git-ssh-known-hosts
+              readOnly: true
+            - name: anthropic-api-key
+              mountPath: /run/secrets/agentbox/anthropic-api-key
+              readOnly: true
+            - name: litellm-proxy-key
+              mountPath: /run/secrets/agentbox/litellm-proxy-key
+              readOnly: true
+            # NetBird setup key (agentbox >= 0.3.46): netbird-join.sh joins the prod-k3s
+            # overlay when this file exists, else it logs "netbird off" and the pod starts as before.
+            - name: netbird-setup-key
+              mountPath: /run/secrets/agentbox/netbird
+              readOnly: true
+            # sshd's AuthorizedKeysFile (lordmuffin/agentbox sshd_config): root-owned and
+            # read-only, so an agent can't add a key to it.
+            - name: ssh-authorized-keys
+              mountPath: /etc/agentbox/ssh
+              readOnly: true
+          resources:
+            requests:
+              cpu: 500m
+              memory: 8Gi
+            limits:
+              cpu: "4"
+              memory: 14Gi
+      volumes:
+        - name: cache
+          emptyDir:
+            sizeLimit: 20Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 8Gi
+        - name: runtime
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        # Secret volumes: root-owned, group 1000 (fsGroup), so 0400 reads as 0440
+        # for the agent user. ssh accepts that for a key it doesn't own.
+        - name: tether-hmac
+          secret:
+            secretName: agentbox-tether-hmac
+            defaultMode: 0400
+            items:
+              - key: key
+                path: key
+        # Optional: without it the entrypoint turns app sign-in off (agentbox >= 0.3.2).
+        - name: tether-app-session
+          secret:
+            secretName: agentbox-tether-app-session
+            defaultMode: 0400
+            optional: true
+            items:
+              - key: key
+                path: key
+        # Optional: without it the pod still starts, but tetherd runs single-tenant.
+        - name: tether-seal
+          secret:
+            secretName: agentbox-tether-seal
+            defaultMode: 0400
+            optional: true
+            items:
+              # A 1Password Password item: its field is `password`, not `key`.
+              - key: password
+                path: key
+        # Optional: without it the pod still starts and tetherd makes its own VAPID key
+        # on the home volume (the phone must then register again after a restore).
+        - name: tether-vapid
+          secret:
+            secretName: agentbox-tether-vapid
+            defaultMode: 0400
+            optional: true
+            items:
+              - key: key
+                path: key
+        # Optional: the federation secret shared with the PC's tetherd. Without it the
+        # entrypoint drops the satellite and tetherd starts as no hub (the PC then
+        # publishes its approvals itself), never a ContainerCreating pod (#879) or a
+        # tetherd that won't start (#895).
+        - name: tether-satellite-andrew-gamingpc
+          secret:
+            secretName: agentbox-tether-satellite-andrew-gamingpc
+            defaultMode: 0400
+            optional: true
+            items:
+              - key: secret
+                path: secret
+        # Optional: the HMAC secret Forgejo signs TSF webhooks with. Without it the
+        # entrypoint (agentbox >= 0.3.60) turns TETHER_TSF off and tetherd still starts.
+        - name: tether-ingress
+          secret:
+            secretName: agentbox-tether-ingress
+            defaultMode: 0400
+            optional: true
+            items:
+              - key: secret
+                path: secret
+        - name: forgejo-token
+          secret:
+            secretName: agentbox-forgejo-token
+            defaultMode: 0400
+            items:
+              - key: token
+                path: token
+        # Optional: a missing Secret (or key) must never keep agentbox-0 in
+        # ContainerCreating. 1Password's field `private key` becomes the Secret key
+        # `private-key` (the operator turns spaces into hyphens).
+        - name: git-ssh
+          secret:
+            secretName: agentbox-git-ssh
+            defaultMode: 0400
+            optional: true
+            items:
+              - key: private-key
+                path: key
+        # lifeos-user-push's write deploy key on lordmuffin/lifeos-user only (SSH Key
+        # item; field `private key` -> Secret key private-key). Optional: without it the
+        # sidecar logs "push off" and the freshness check alarms.
+        - name: lifeos-user-push-key
+          secret:
+            secretName: agentbox-lifeos-user-push
+            defaultMode: 0400
+            optional: true
+            items:
+              - key: private-key
+                path: key
+        - name: lifeos-user-push-script
+          configMap:
+            name: agentbox-lifeos-user-push
+            defaultMode: 0444
+        # The pinned host key of git-ssh.apj.dev, a public value kept in git.
+        - name: git-ssh-known-hosts
+          configMap:
+            name: agentbox-git-ssh-known-hosts
+            defaultMode: 0444
+            optional: true
+            items:
+              - key: known_hosts
+                path: known_hosts
+        # Reflected from traefik (apps/networking/traefik-tether-mtls/certificates.yaml).
+        # ca.crt is tether-proxy-ca's PUBLIC certificate; the CA key never leaves
+        # traefik. tetherd reads these with no file-mode check.
+        - name: tetherd-server
+          secret:
+            secretName: tetherd-server-tls
+            defaultMode: 0400
+            optional: true
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+              - key: ca.crt
+                path: ca.crt
+        - name: anthropic-api-key
+          secret:
+            secretName: agentbox-anthropic-api-key
+            defaultMode: 0400
+            optional: true
+            items:
+              - key: credential
+                path: credential
+        # Optional: without it the pod still starts and tetherd runs with
+        # suggestions off.
+        - name: litellm-proxy-key
+          secret:
+            secretName: litellm-proxy-key
+            defaultMode: 0400
+            optional: true
+            items:
+              - key: password
+                path: password
+        # Optional: no Secret (the 1Password item does not exist yet) means no
+        # NetBird, and the pod still starts. docs/prod-cluster.md §Agentbox access.
+        - name: netbird-setup-key
+          secret:
+            secretName: agentbox-netbird-setup-key
+            defaultMode: 0400
+            optional: true
+            items:
+              - key: password
+                path: setup-key
+        # The PC's public key for sshd (docs/agentbox.md §herdr machine). A
+        # directory mount, not subPath, so a change reaches sshd without a restart.
+        - name: ssh-authorized-keys
+          configMap:
+            name: agentbox-ssh-authorized-keys
+            defaultMode: 0444
+            items:
+              - key: authorized_keys
+                path: authorized_keys
+  volumeClaimTemplates:
+    - metadata:
+        name: home
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: local-path
+        resources:
+          requests:
+            storage: 80Gi

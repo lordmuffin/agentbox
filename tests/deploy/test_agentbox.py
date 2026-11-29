@@ -1,0 +1,1324 @@
+"""agentbox as a Flux tenant: the manifests in deploy/ (homelab-gitops docs/agentbox.md).
+
+Ported from homelab-gitops tests/tdd/test_agentbox.py (and the one StatefulSet check in
+test_agentbox_prod_kubeconfig.py) when the manifests moved here. Every assertion about the
+workload is kept; what changed is where each object lives:
+
+- deploy/k8s/base/ holds every namespaced object of apps/services/agentbox/, with no
+  namespace and no Namespace; the overlays set namespace agentbox. The k3s2 overlays add
+  the kubectl-readonly and alerts components; prod adds neither.
+- The Namespace, the PriorityClass, the ClusterRole and ClusterRoleBinding agentbox-reader
+  and the Secret agentbox-ssh-pc-token stay with the platform. Their exact manifests are
+  in deploy/PLATFORM-HANDOFF.md, and the checks on them read those blocks.
+- Checks that also read a platform file (the tether ingress, Traefik, the reflector
+  certificate, docs/agentbox.md §Decisions, today's render) need a homelab-gitops checkout:
+  HOMELAB_GITOPS=<dir>, or one next to this repo. CI (.forgejo/workflows/tenant.yml) sets
+  it to the pinned commit; without one those checks skip.
+- Checks that render need kustomize on PATH, and skip without it.
+
+The workload, as before:
+
+- One pod, pinned to the node docs/agentbox.md §Decisions chose, inside the
+  critical-stateful allowlist. Its home is a local-path volume, never NFS: tetherd's
+  SQLite and git's locks misbehave on NFS.
+- Non-root, no privilege, no hostPath, and no Kubernetes API token by default. The
+  read-only kubectl component is in both k3s2 overlays and mounts its token at a path of
+  its own.
+- Secrets arrive as files from one OnePasswordItem each, never as env.
+- tetherd's client CA is the PUBLIC ca.crt of tether-proxy-ca, carried by the
+  tetherd-server-tls Secret that cert-manager issues in traefik and reflector copies
+  here (the only reflection into agentbox). The tether-proxy-ca Secret holds the CA
+  key, and whoever has that key can sign in to tether as anyone, so nothing here may
+  name, copy or reflect it.
+- The namespace is default-deny both ways. Egress is the short list in
+  docs/agentbox.md §Decisions egress-cidrs, named post-DNAT (backend pods and
+  target ports, never a VIP), and ingress is 7443 from Traefik only. The API
+  servers are reachable only with the kubectl component.
+- A PDB with maxUnavailable 0, so a drain never evicts a turn mid-flight, and a
+  non-preempting PriorityClass above default workloads.
+- Alerts reach a person through ntfy, by the real Alertmanager route tree.
+"""
+import copy
+import functools
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+DEPLOY = ROOT / "deploy"
+BASE = DEPLOY / "k8s/base"
+LIVE = DEPLOY / "k8s/agentbox"  # k3s2, live channel: what services-agentbox applied
+LAB = DEPLOY / "k8s/agentbox-lab"
+PROD = DEPLOY / "k8s/agentbox-prod"
+READER = DEPLOY / "k8s/components/kubectl-readonly"
+ALERTS = DEPLOY / "k8s/components/alerts"
+FLUX = DEPLOY / "flux"
+HANDOFF = DEPLOY / "PLATFORM-HANDOFF.md"
+ENTRIES = {  # entry directory -> the overlay its Kustomization applies
+    "k3s2/live": "./deploy/k8s/agentbox",
+    "k3s2/lab": "./deploy/k8s/agentbox-lab",
+    "prod/live": "./deploy/k8s/agentbox-prod",
+}
+NAMESPACE = "agentbox"
+SERVER_SECRET = "tetherd-server-tls"
+# Where entrypoint.sh reads them (its header), and the 1Password item behind each.
+SECRET_FILES = {
+    "/run/secrets/agentbox/tether-hmac/key": "agentbox-tether-hmac",
+    "/run/secrets/agentbox/tether-vapid/key": "agentbox-tether-vapid",
+    "/run/secrets/agentbox/tether-app-session/key": "agentbox-tether-app-session",
+    "/run/secrets/agentbox/tether-seal/key": "agentbox-tether-seal",
+    "/run/secrets/agentbox/tether-satellites/andrew-gamingpc/secret": "agentbox-tether-satellite-andrew-gamingpc",
+    "/run/secrets/agentbox/forgejo-token/token": "agentbox-forgejo-token",
+    "/run/secrets/agentbox/git-ssh/key": "agentbox-git-ssh",
+    "/run/secrets/agentbox/anthropic-api-key/credential": "agentbox-anthropic-api-key",
+    "/run/secrets/agentbox/litellm-proxy-key/password": "litellm-proxy-key",
+    "/run/secrets/agentbox/netbird/setup-key": "agentbox-netbird-setup-key",
+    "/run/secrets/agentbox/tether-ingress/secret": "agentbox-tether-ingress",
+    # Mounted in the lifeos-user-push sidecar only (homelab-gitops docs/lifeos-user-backup.md).
+    "/run/secrets/agentbox/lifeos-user-push/key": "agentbox-lifeos-user-push",
+}
+# litellm-proxy's per-caller key keeps that convention's Secret name (litellm-proxy-key,
+# docs/litellm-proxy-auth.md) instead of an agentbox- prefix.
+LITELLM_ITEM = ("litellm-proxy-key", "LiteLLM Proxy Key - agentbox")
+# agentbox-git-ssh is the Secret name; its 1Password item is titled `agentbox SSH`.
+ITEM_TITLES = {LITELLM_ITEM[0]: LITELLM_ITEM[1], "agentbox-git-ssh": "agentbox SSH",
+               "agentbox-netbird-setup-key": "NetBird Setup Key - agentbox"}
+SUGGEST_KEY = "/run/secrets/agentbox/litellm-proxy-key/password"
+# Optional volumes. tetherd-server-tls is not a 1Password item: without it tetherd's
+# proxy listener stays off (no CA file) and the harness still runs.
+OPTIONAL_ITEMS = {"agentbox-anthropic-api-key", LITELLM_ITEM[0], SERVER_SECRET, "agentbox-tether-vapid",
+                  "agentbox-tether-app-session", "agentbox-tether-seal", "agentbox-tether-satellite-andrew-gamingpc",
+                  "agentbox-git-ssh", "agentbox-netbird-setup-key", "agentbox-tether-ingress",
+                  "agentbox-lifeos-user-push"}
+IMAGE = "git.apj.dev/lordmuffin/agentbox"
+PULL_ITEM = "agentbox-registry-pull"
+IMAGE_REPO = "lordmuffin/agentbox"
+DIGEST = r"sha256:[0-9a-f]{64}"
+
+
+def _platform():
+    env = os.environ.get("HOMELAB_GITOPS")
+    if env:
+        p = Path(env)
+        if not (p / "docs/flux-tenants.md").is_file():
+            raise RuntimeError(f"HOMELAB_GITOPS={env} is not a homelab-gitops checkout")
+        return p
+    sibling = ROOT.parent / "homelab-gitops"
+    return sibling if (sibling / "docs/flux-tenants.md").is_file() else None
+
+
+PLATFORM = _platform()
+needs_platform = unittest.skipUnless(PLATFORM, "no homelab-gitops checkout (set HOMELAB_GITOPS)")
+needs_kustomize = unittest.skipUnless(shutil.which("kustomize"), "kustomize not on PATH")
+
+
+def platform(rel):
+    """A file in the homelab-gitops checkout; skips the test when there is none."""
+    if PLATFORM is None:
+        raise unittest.SkipTest("no homelab-gitops checkout (set HOMELAB_GITOPS)")
+    return PLATFORM / rel
+
+
+@functools.lru_cache(maxsize=None)
+def _parsed(path):
+    return [d for d in yaml.safe_load_all(Path(path).read_text()) if d]
+
+
+def docs(path):
+    """The YAML documents in a file, parsed once per run; each call gets its own copy."""
+    return copy.deepcopy(_parsed(str(path)))
+
+
+def objects():
+    """Every object deploy/k8s/base lists, with the overlays' namespace filled in."""
+    base = yaml.safe_load((BASE / "kustomization.yaml").read_text())
+    kus = yaml.safe_load((LIVE / "kustomization.yaml").read_text())
+    out = []
+    for f in base["resources"]:
+        for d in docs(BASE / f):
+            d.setdefault("metadata", {}).setdefault("namespace", kus["namespace"])
+            out.append(d)
+    return kus, out
+
+
+def handoff_objects():
+    """The manifests deploy/PLATFORM-HANDOFF.md hands to the platform, from its yaml blocks."""
+    blocks = re.findall(r"^```yaml\n(.*?)^```$", HANDOFF.read_text(), re.S | re.M)
+    return [d for b in blocks for d in yaml.safe_load_all(b) if d]
+
+
+def decision(key):
+    """A `- key: value` line from homelab-gitops docs/agentbox.md §Decisions."""
+    text = platform("docs/agentbox.md").read_text().split("\n## Decisions\n", 1)[1]
+    m = re.search(rf"^- {re.escape(key)}: (.+)$", text, re.M)
+    if not m:
+        raise AssertionError(f"no {key} in docs/agentbox.md §Decisions")
+    return m.group(1).strip()
+
+
+def by_kind(objs, kind):
+    return [o for o in objs if o["kind"] == kind]
+
+
+@functools.lru_cache(maxsize=None)
+def _render(path):
+    return subprocess.run(["kustomize", "build", path], capture_output=True, text=True, check=True).stdout
+
+
+def build(path):
+    """`kustomize build` output: overlays include `../base` and components. Each path is
+    rendered once per run; every call gets its own copy of the objects."""
+    return [d for d in yaml.safe_load_all(_render(str(path))) if d]
+
+
+def statefulset(objs):
+    (sts,) = by_kind(objs, "StatefulSet")
+    return sts
+
+
+class Workload(unittest.TestCase):
+    def setUp(self):
+        self.kus, self.objs = objects()
+        self.sts = statefulset(self.objs)
+        self.pod = self.sts["spec"]["template"]["spec"]
+        (self.c,) = self.pod["containers"]
+
+    def env(self):
+        return {e["name"]: e for e in self.c.get("env", [])}
+
+    def mounts(self):
+        return {m["mountPath"]: m for m in self.c["volumeMounts"]}
+
+    def volumes(self):
+        return {v["name"]: v for v in self.pod["volumes"]}
+
+    def test_image_has_a_tetherd_with_web_push(self):
+        # v0.2.0's tetherd has no --notify and still needs Home Assistant. The first
+        # image built from a tether with webpush and no HA is v0.3.0 (lordmuffin/agentbox);
+        # the cut-over PR stays a draft until that tag exists on GHCR. Never merge it against v0.2.0.
+        # v0.3.6 was the first whose entrypoint makes 0600 copies of TETHER_SATELLITES' files
+        # and drops an unusable one instead of letting tetherd refuse to start (Federation).
+        self.assertEqual(self.c["image"], "git.apj.dev/lordmuffin/agentbox:v0.3.65@sha256:13a8bb7ccfd4fd01ea47482e816e7b7bbaaead6dd6c0a4482858e8a28571aaf3")
+
+    def test_android_app_sign_in_is_all_three_settings(self):
+        # tetherd refuses to start on a partial --app-* set (#895 took tether down).
+        env = self.env()
+        self.assertEqual(env["TETHER_APP_OIDC_ISSUER"]["value"], "https://pocket-id.apj.dev")
+        self.assertRegex(env["TETHER_APP_OIDC_CLIENT_ID"]["value"], r"^[0-9a-f-]{36}$")
+        self.assertEqual(env["TETHER_APP_SESSION_KEY_FILE"]["value"],
+                         "/run/secrets/agentbox/tether-app-session/key")
+
+    def test_tenancy_matches_the_ingress(self):
+        # A single-mode tetherd behind a host with no forward-auth answers every browser
+        # 403 (#975 merged before the hub was switched). Change both together.
+        env = self.env()
+        multi = env.get("TETHER_TENANCY", {}).get("value", "single") == "multi"
+        for f in ("ingress.yaml", "ingress-promoted.yaml"):
+            for ing in docs(platform("apps/services/tether") / f):
+                if ing["kind"] != "Ingress":
+                    continue
+                mws = ing["metadata"]["annotations"]["traefik.ingress.kubernetes.io/router.middlewares"]
+                self.assertIs("forward-auth" not in mws, multi, f)
+
+    def test_notifies_by_web_push_with_no_home_assistant(self):
+        env = self.env()
+        self.assertEqual(env["TETHER_NOTIFY"]["value"], "webpush")
+        # A URL, so no email address is in git.
+        self.assertRegex(env["TETHER_WEBPUSH_SUBJECT"]["value"], r"^https://")
+        self.assertEqual(env["TETHER_WEBPUSH_KEY"]["value"], "/run/secrets/agentbox/tether-vapid/key")
+        self.assertEqual([n for n in env if n.startswith("TETHER_HA_")], [])
+        self.assertNotIn("ha-token", self.volumes())
+        self.assertNotIn("home-assistant", yaml.safe_dump(self.pod["volumes"]))
+
+    def test_vapid_key_is_its_own_optional_item(self):
+        items = {o["metadata"]["name"]: o for o in by_kind(self.objs, "OnePasswordItem")}
+        self.assertEqual(items["agentbox-tether-vapid"]["spec"]["itemPath"], "vaults/HomeLab/items/agentbox-tether-vapid")
+        (vol,) = [v for v in self.pod["volumes"] if v.get("secret", {}).get("secretName") == "agentbox-tether-vapid"]
+        # Optional, or a missing 1Password item is #879's ContainerCreating again.
+        self.assertIs(vol["secret"]["optional"], True)
+        self.assertEqual([(i["key"], i["path"]) for i in vol["secret"]["items"]], [("key", "key")])
+
+    def test_web_terminal_needs_no_allowed_peers(self):
+        # --allowed-peers gates tetherd's loopback gateway (127.0.0.1, unused in the pod).
+        # The proxy listener serves the web terminal and ignores it, admitting by
+        # --allowed-users (tether docs/proxy.md).
+        self.assertNotIn("TETHER_ALLOWED_PEERS", self.env())
+
+    def test_everything_is_in_the_agentbox_namespace(self):
+        # Every overlay sets it; the Namespace itself is the platform's (the tenant stub).
+        for overlay in (LIVE, LAB, PROD):
+            self.assertEqual(yaml.safe_load((overlay / "kustomization.yaml").read_text())["namespace"],
+                             NAMESPACE, overlay)
+        self.assertFalse(by_kind(self.objs, "Namespace"))
+        self.assertNotIn("namespace", yaml.safe_load((BASE / "kustomization.yaml").read_text()))
+        (ns,) = by_kind(handoff_objects(), "Namespace")
+        self.assertEqual(ns["metadata"]["name"], NAMESPACE)
+
+    def test_one_replica_named_agentbox(self):
+        self.assertEqual(self.sts["metadata"]["name"], "agentbox")
+        self.assertEqual(self.sts["spec"]["replicas"], 1)
+        self.assertEqual(self.sts["spec"]["serviceName"], "agentbox")
+
+    def test_image_is_one_semver_tag_pinned_by_digest(self):
+        # Tag and digest, so a re-pushed tag can't change what runs. What a cluster runs is
+        # the channel component's pin (ImagePins); this is the release main starts from.
+        m = re.fullmatch(rf"{re.escape(IMAGE)}:v(\d+\.\d+\.\d+)@{DIGEST}", self.c["image"])
+        self.assertTrue(m, self.c["image"])
+
+    def test_the_doc_names_the_image(self):
+        # homelab-gitops docs/agentbox.md §Image names this repo and, while it still names
+        # a tag rather than the channels (deploy/PLATFORM-HANDOFF.md §Platform changes 6),
+        # the same one.
+        image = platform("docs/agentbox.md").read_text().split("\n## Image\n", 1)[1].split("\n## ", 1)[0]
+        self.assertIn(IMAGE_REPO, image)
+        if re.search(rf"`{re.escape(IMAGE)}:v\d", image):
+            self.assertIn(f"`{self.c['image']}`", image)
+
+    def test_pinned_to_the_chosen_node_inside_the_allowlist(self):
+        node = decision("node")
+        self.assertEqual(self.pod["nodeSelector"], {"kubernetes.io/hostname": node})
+        terms = self.pod["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+        for term in terms:  # terms are ORed: every one must demand the allowlist label
+            self.assertIn(
+                {"key": "homelab.apj.dev/critical-stateful", "operator": "In", "values": ["true"]},
+                term["matchExpressions"],
+            )
+
+    def test_resources_match_the_decision(self):
+        m = re.fullmatch(r"requests (\S+)/(\S+), limits (\S+)/(\S+), pvc (\S+)", decision("resources"))
+        self.assertTrue(m, decision("resources"))
+        cpu_req, mem_req, cpu_lim, mem_lim, pvc = m.groups()
+        self.assertEqual(self.c["resources"], {
+            "requests": {"cpu": cpu_req, "memory": mem_req},
+            "limits": {"cpu": cpu_lim, "memory": mem_lim},
+        })
+        (vct,) = self.sts["spec"]["volumeClaimTemplates"]
+        self.assertEqual(vct["spec"]["resources"]["requests"]["storage"], pvc)
+
+    def test_home_is_a_local_path_volume(self):
+        (vct,) = self.sts["spec"]["volumeClaimTemplates"]
+        self.assertEqual(vct["metadata"]["name"], "home")
+        self.assertEqual(vct["spec"]["storageClassName"], "local-path")
+        self.assertEqual(vct["spec"]["accessModes"], ["ReadWriteOnce"])
+        self.assertEqual(self.mounts()["/home/agent"]["name"], "home")
+
+    def test_home_stays_under_velero_skip_size(self):
+        # volume-policy-local skips PVCs of 100Gi or more (docs/agentbox.md §9).
+        (vct,) = self.sts["spec"]["volumeClaimTemplates"]
+        size = vct["spec"]["resources"]["requests"]["storage"]
+        self.assertRegex(size, r"^\d+Gi$")
+        self.assertLess(int(size[:-2]), 100)
+
+    def test_runs_unprivileged_as_uid_1000(self):
+        psc = self.pod["securityContext"]
+        self.assertIs(psc["runAsNonRoot"], True)
+        self.assertEqual((psc["runAsUser"], psc["runAsGroup"], psc["fsGroup"]), (1000, 1000, 1000))
+        self.assertEqual(psc["seccompProfile"], {"type": "RuntimeDefault"})
+        csc = self.c["securityContext"]
+        self.assertIs(csc["runAsNonRoot"], True)
+        self.assertIs(csc["allowPrivilegeEscalation"], False)
+        self.assertEqual(csc["capabilities"], {"drop": ["ALL"]})
+        self.assertFalse(csc.get("privileged", False))
+        self.assertEqual(csc["seccompProfile"], {"type": "RuntimeDefault"})
+        for key in ("hostNetwork", "hostPID", "hostIPC"):
+            self.assertFalse(self.pod.get(key, False), key)
+
+    def test_no_hostpath(self):
+        for v in self.pod["volumes"]:
+            self.assertNotIn("hostPath", v, v["name"])
+
+    def test_no_api_token_by_default(self):
+        self.assertIs(self.pod["automountServiceAccountToken"], False)
+        self.assertNotIn("serviceAccountName", self.pod)
+        for v in self.pod["volumes"]:
+            for src in v.get("projected", {}).get("sources", []):
+                self.assertNotIn("serviceAccountToken", src, v["name"])
+        self.assertNotIn("KUBECONFIG", self.env())
+        self.assertFalse(by_kind(self.objs, "ClusterRole"))
+        self.assertFalse(by_kind(self.objs, "ClusterRoleBinding"))
+
+    def test_grace_period_covers_the_entrypoint_stop(self):
+        self.assertEqual(self.pod["terminationGracePeriodSeconds"], 120)
+        stop = int(self.env().get("AGENTBOX_STOP_TIMEOUT", {"value": "100"})["value"])
+        self.assertLess(stop, self.pod["terminationGracePeriodSeconds"])
+
+    def test_pod_ip_from_the_downward_api(self):
+        self.assertEqual(self.env()["POD_IP"]["valueFrom"], {"fieldRef": {"fieldPath": "status.podIP"}})
+
+    def test_no_secret_reaches_the_environment(self):
+        for e in self.c.get("env", []):
+            self.assertNotIn("secretKeyRef", e.get("valueFrom", {}), e["name"])
+        self.assertFalse(self.c.get("envFrom"))
+
+    def test_each_env_name_once(self):
+        # Server-side apply refuses a list-map with a duplicate key. homelab-gitops' base
+        # had GOFLAGS twice, hidden there by the kubectl-readonly patch's merge.
+        for c in [self.c] + self.pod.get("initContainers", []):
+            names = [e["name"] for e in c.get("env", [])]
+            self.assertEqual(len(names), len(set(names)), c["name"])
+        self.assertEqual(self.env()["GOFLAGS"]["value"], "-mod=mod")
+
+    def test_caches_are_off_the_pvc_and_out_of_backups(self):
+        env = {k: v.get("value", "") for k, v in self.env().items()}
+        cache = self.mounts()
+        for var in ("GOCACHE", "GOMODCACHE", "npm_config_cache"):
+            self.assertIn(var, env)
+            self.assertFalse(env[var].startswith("/home/agent"), var)
+            (mount,) = [m for p, m in cache.items() if env[var].startswith(p + "/")]
+            self.assertIn("emptyDir", self.volumes()[mount["name"]])
+        excludes = self.sts["spec"]["template"]["metadata"]["annotations"]["backup.velero.io/backup-volumes-excludes"]
+        for name, vol in self.volumes().items():
+            if "emptyDir" in vol:
+                self.assertIn(name, excludes.split(","), name)
+
+    def test_secret_copies_stay_in_memory(self):
+        runtime = self.env()["AGENTBOX_RUNTIME_DIR"]["value"]
+        (mount,) = [m for p, m in self.mounts().items() if runtime == p or runtime.startswith(p + "/")]
+        self.assertEqual(self.volumes()[mount["name"]]["emptyDir"].get("medium"), "Memory")
+
+    def test_only_port_7443(self):
+        (svc,) = by_kind(self.objs, "Service")
+        self.assertEqual(svc["metadata"]["name"], "agentbox")
+        self.assertEqual(
+            [(p["name"], p["port"], p.get("targetPort")) for p in svc["spec"]["ports"]],
+            [("https", 7443, "https")],
+        )
+        self.assertEqual(svc["spec"]["selector"], self.sts["spec"]["selector"]["matchLabels"])
+        self.assertEqual([(p["name"], p["containerPort"]) for p in self.c["ports"]], [("https", 7443)])
+
+    def test_nothing_published(self):
+        for kind in ("Ingress", "IngressRoute"):
+            self.assertFalse(by_kind(self.objs, kind), kind)
+
+    def test_nothing_published_on_the_platform(self):
+        for path in ("apps/services/service-control/catalog.yaml", "apps/security/user-onboarding/spec/apps.yaml"):
+            self.assertNotIn("agentbox", platform(path).read_text(), path)
+
+
+class Secrets(unittest.TestCase):
+    def setUp(self):
+        _, self.objs = objects()
+        self.sts = statefulset(self.objs)
+        self.pod = self.sts["spec"]["template"]["spec"]
+        (self.c,) = self.pod["containers"]
+        self.items = {o["metadata"]["name"]: o for o in by_kind(self.objs, "OnePasswordItem")}
+
+    def files(self):
+        """mountPath/item path -> (volume, secret name) for every secret volume, in the
+        main container or a sidecar (initContainers with restartPolicy Always)."""
+        vols = {v["name"]: v for v in self.pod["volumes"]}
+        out = {}
+        mounts = [m for c in [self.c] + self.pod.get("initContainers", []) for m in c["volumeMounts"]]
+        for m in mounts:
+            v = vols.get(m["name"], {})  # "home" is the volumeClaimTemplate
+            if "secret" not in v:
+                continue
+            for item in v["secret"]["items"]:
+                out[f"{m['mountPath']}/{item['path']}"] = (v, v["secret"]["secretName"])
+        return out
+
+    def test_image_is_pulled_with_a_dockerconfigjson_item(self):
+        self.assertIn({"name": PULL_ITEM}, self.pod["imagePullSecrets"])
+        item = self.items[PULL_ITEM]
+        self.assertEqual(item["type"], "kubernetes.io/dockerconfigjson")
+        self.assertEqual(item["spec"]["itemPath"], f"vaults/HomeLab/items/{PULL_ITEM}")
+
+    def test_one_onepassworditem_per_secret_in_homelab(self):
+        self.assertEqual(set(self.items) - {PULL_ITEM}, set(SECRET_FILES.values()))
+        for name, item in self.items.items():
+            self.assertEqual(item["apiVersion"], "onepassword.com/v1")
+            if name in ITEM_TITLES:
+                self.assertEqual(item["spec"]["itemPath"], f"vaults/HomeLab/items/{ITEM_TITLES[name]}")
+                continue
+            self.assertTrue(name.startswith("agentbox"))
+            self.assertRegex(item["spec"]["itemPath"], rf"^vaults/HomeLab/items/{re.escape(name)}$")
+
+    def test_every_secret_is_a_file_where_the_entrypoint_looks(self):
+        files = self.files()
+        for path, item in SECRET_FILES.items():
+            with self.subTest(path=path):
+                self.assertIn(path, files)
+                self.assertEqual(files[path][1], item)
+
+    def test_modes_and_optionality(self):
+        for path, (vol, name) in self.files().items():
+            with self.subTest(path=path):
+                self.assertIn(vol["secret"]["defaultMode"], (0o400, 0o600))
+                self.assertIs(vol["secret"].get("optional", False), name in OPTIONAL_ITEMS)
+        for m in self.c["volumeMounts"]:
+            if m["mountPath"].startswith("/run/secrets/"):
+                self.assertIs(m.get("readOnly"), True, m["mountPath"])
+
+    def test_every_mounted_object_has_a_source(self):
+        # A volume naming a ConfigMap or Secret that nothing creates leaves the pod in
+        # ContainerCreating (FailedMount) for good. The sources are this kustomization's
+        # ConfigMaps, Secrets and OnePasswordItems, plus the one reflected Secret.
+        made = {o["metadata"]["name"] for o in self.objs
+                if o["kind"] in ("ConfigMap", "Secret", "OnePasswordItem")} | {SERVER_SECRET}
+        for v in self.pod["volumes"]:
+            refs = [v["configMap"]["name"]] if "configMap" in v else []
+            refs += [v["secret"]["secretName"]] if "secret" in v else []
+            for src in v.get("projected", {}).get("sources", []):
+                refs += [s["name"] for k, s in src.items() if k in ("configMap", "secret")]
+            for ref in refs:
+                with self.subTest(volume=v["name"], ref=ref):
+                    self.assertIn(ref, made)
+
+    def test_git_ssh_key_is_the_agentbox_ssh_item_and_optional(self):
+        item = self.items["agentbox-git-ssh"]
+        self.assertEqual(item["spec"]["itemPath"], "vaults/HomeLab/items/agentbox SSH")
+        vol = {v["name"]: v for v in self.pod["volumes"]}["git-ssh"]["secret"]
+        # 1Password's `private key` field is the Secret key `private-key`.
+        self.assertEqual(vol["items"], [{"key": "private-key", "path": "key"}])
+        self.assertIs(vol["optional"], True)
+        # The entrypoint (>= 0.3.10) installs it into ~/.ssh; no env points git at it.
+        env = {e["name"] for e in self.c["env"]}
+        self.assertNotIn("GIT_SSH_COMMAND", env)
+
+    def test_git_ssh_known_hosts_is_a_pinned_optional_configmap(self):
+        cm = {o["metadata"]["name"]: o for o in by_kind(self.objs, "ConfigMap")}["agentbox-git-ssh-known-hosts"]
+        lines = [l for l in cm["data"]["known_hosts"].splitlines() if l.strip() and not l.startswith("#")]
+        self.assertTrue(lines)
+        for l in lines:
+            host, kind, blob = l.split()[:3]
+            self.assertEqual(host, "git-ssh.apj.dev")
+            self.assertTrue(kind.startswith(("ssh-", "ecdsa-")))
+            self.assertNotIn("PRIVATE", l)
+        vol = {v["name"]: v for v in self.pod["volumes"]}["git-ssh-known-hosts"]["configMap"]
+        self.assertEqual(vol["name"], "agentbox-git-ssh-known-hosts")
+        self.assertIs(vol["optional"], True)
+        self.assertEqual(vol["items"], [{"key": "known_hosts", "path": "known_hosts"}])
+        mounts = {m["mountPath"]: m for m in self.c["volumeMounts"]}
+        m = mounts["/run/secrets/agentbox/git-ssh-known-hosts"]
+        self.assertEqual(m["name"], "git-ssh-known-hosts")
+        self.assertIs(m["readOnly"], True)
+
+    def test_git_ssh_mounts_do_not_nest(self):
+        # A mount inside another read-only volume's directory can't be created.
+        paths = [m["mountPath"] for m in self.c["volumeMounts"]]
+        for a in paths:
+            for b in paths:
+                if a != b:
+                    self.assertFalse(b.startswith(a + "/"), (a, b))
+
+    def test_suggestions_use_the_lab_proxy_and_agentboxs_own_key_file(self):
+        env = {e["name"]: e for e in self.c["env"]}
+        self.assertEqual(env["TETHER_SUGGEST_URL"]["value"], "https://litellm-proxy.lab.apj.dev")
+        self.assertEqual(env["TETHER_LITELLM_URL"]["value"], "https://litellm-proxy.lab.apj.dev")
+        self.assertEqual(env["TETHER_SUGGEST_MODEL"]["value"], "qwen3.8-flash-next")
+        self.assertEqual(env["TETHER_SUGGEST_KEY_FILE"]["value"], SUGGEST_KEY)
+        self.assertIn(SUGGEST_KEY, self.files())
+
+    def test_tsf_is_on_with_merge_off(self):
+        # tether docs/tsf.md, docs/agentbox.md §TSF. The code default of --tsf stays off;
+        # only this deployment turns it on, and never --tsf-allow-merge.
+        env = {e["name"]: e.get("value") for e in self.c["env"]}
+        self.assertEqual(env["TETHER_TSF"], "1")
+        self.assertNotIn("TETHER_TSF_ALLOW_MERGE", env)
+        self.assertNotIn("TETHER_TSF_DEPLOY_CMD", env)
+        self.assertEqual(env["TETHER_INGRESS_SECRET_FILE"], "/run/secrets/agentbox/tether-ingress/secret")
+        self.assertIn(env["TETHER_INGRESS_SECRET_FILE"], self.files())
+        self.assertEqual(env["TETHER_TSF_CLASSIFIER_URL"], "https://litellm-proxy.lab.apj.dev")
+        self.assertEqual(env["TETHER_TSF_CLASSIFIER_MODEL"], "qwen3.8-flash-next")
+        self.assertEqual(env["TETHER_TSF_CLASSIFIER_KEY_FILE"], SUGGEST_KEY)
+        # The model needs ~25 s; tetherd's 15 s default rejected every event.
+        self.assertEqual(env["TETHER_TSF_CLASSIFIER_TIMEOUT"], "60s")
+        repos = dict(r.split("=", 1) for r in env["TETHER_TSF_REPOS"].split(","))
+        for repo, path in repos.items():
+            self.assertRegex(repo, r"^lordmuffin/[A-Za-z0-9._-]+$")
+            self.assertEqual(path, "/home/agent/git/" + repo.split("/", 1)[1])
+        self.assertIn("lordmuffin/tether", repos)
+        argv = json.loads(env["TETHER_TSF_BUILD_CMD"])
+        self.assertTrue(all(isinstance(a, str) for a in argv))
+        self.assertEqual(argv[:2], ["sh", "-c"])
+        self.assertEqual(argv[-1], "{prompt_file}")
+        self.assertNotIn("{prompt_file}", argv[2])  # the file reaches sh as $1, never in its script
+        self.assertNotIn("dangerously", argv[2])
+
+    def test_docs_list_every_item(self):
+        text = platform("docs/agentbox.md").read_text()
+        self.assertIn("## Secrets to create", text)
+        section = text.split("## Secrets to create", 1)[1].split("\n## ", 1)[0]
+        for name in self.items:
+            self.assertIn(f"`{name}`", section)
+
+
+# --- Tether federation: this tetherd is the hub, the PC's a satellite --------------------
+# tether docs/federation.md. The satellite (andrew-gamingpc) hands its approvals to this
+# tetherd through tether-app.apj.dev's /v1/federation/* (HMAC-signed, no forward-auth),
+# holding a WebSocket to /v1/federation/stream open, and the phone answers them here.
+SATELLITES = {"andrew-gamingpc": "agentbox-tether-satellite-andrew-gamingpc"}
+SATELLITE_DIR = "/run/secrets/agentbox/tether-satellites"
+DNS_LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+class Federation(unittest.TestCase):
+    def setUp(self):
+        _, self.objs = objects()
+        self.pod = statefulset(self.objs)["spec"]["template"]["spec"]
+        (self.c,) = self.pod["containers"]
+        self.env = {e["name"]: e for e in self.c["env"]}
+
+    def satellites(self):
+        out = {}
+        for entry in self.env["TETHER_SATELLITES"]["value"].split(","):
+            name, path = entry.split("=", 1)
+            out[name] = path
+        return out
+
+    def test_one_satellite_per_item_at_its_own_path(self):
+        sats = self.satellites()
+        self.assertEqual(set(sats), set(SATELLITES))
+        for name, path in sats.items():
+            with self.subTest(name=name):
+                self.assertRegex(name, DNS_LABEL)  # tetherd's --satellites name rule
+                self.assertEqual(path, f"{SATELLITE_DIR}/{name}/secret")
+                self.assertEqual(SECRET_FILES[path], SATELLITES[name])
+
+    def test_hub_only_never_a_satellite_too(self):
+        # tetherd's config.Validate refuses any hub setting with any satellite setting.
+        for n in ("TETHER_HUB_URL", "TETHER_HUB_SECRET_FILE", "TETHER_SATELLITE_NAME",
+                  "TETHER_HUB_HANDOFF_TIMEOUT"):
+            self.assertNotIn(n, self.env)
+
+    def test_secret_is_never_the_hmac_key(self):
+        # tetherd refuses a satellite file that is the --hmac-secret-file.
+        for path in self.satellites().values():
+            self.assertNotEqual(SECRET_FILES[path], "agentbox-tether-hmac")
+
+    def test_satellite_secret_is_optional(self):
+        # A missing 1Password item must not take the hub down (#879's ContainerCreating,
+        # #895's tetherd that refused to start): the entrypoint drops the satellite instead.
+        vols = [v for v in self.pod["volumes"]
+                if v.get("secret", {}).get("secretName") in SATELLITES.values()]
+        self.assertEqual(len(vols), len(SATELLITES))
+        for v in vols:
+            self.assertIs(v["secret"]["optional"], True)
+            self.assertEqual(v["secret"]["defaultMode"], 0o400)
+            self.assertEqual([(i["key"], i["path"]) for i in v["secret"]["items"]], [("secret", "secret")])
+
+    def test_satellite_reaches_the_hub_on_the_app_host(self):
+        # /v1/federation/* is outside the access check and HMAC-signed, so it rides the
+        # no-forward-auth host. forward-auth would 302 the satellite to Pocket ID.
+        (ing,) = [d for d in docs(platform("apps/services/tether/ingress-app.yaml")) if d["kind"] == "Ingress"]
+        (rule,) = ing["spec"]["rules"]
+        self.assertEqual(rule["host"], "tether-app.apj.dev")
+        (path,) = rule["http"]["paths"]
+        self.assertEqual((path["path"], path["pathType"]), ("/", "Prefix"))
+        self.assertEqual(path["backend"]["service"]["name"], "tetherd")
+        mws = ing["metadata"]["annotations"]["traefik.ingress.kubernetes.io/router.middlewares"]
+        self.assertEqual(mws, "tether-strip-forwarded-user@kubernetescrd,tether-tetherd-retry@kubernetescrd")
+
+    def test_traefik_passes_the_long_lived_stream(self):
+        # The stream is a WebSocket: HTTP/1.1 to the backend, or the upgrade fails.
+        transports = {d["metadata"]["name"]: d
+                      for d in docs(platform("apps/networking/traefik-tether-mtls/servers-transport.yaml"))}
+        self.assertIs(transports["tether-proxy"]["spec"]["disableHTTP2"], True)
+        # websecure closes an upgraded connection at readTimeout (tether docs/proxy.md
+        # §Known limits) and the satellite reconnects at once; anything far shorter
+        # would churn the stream. No writeTimeout/idleTimeout override: Traefik's
+        # defaults don't cut an active WebSocket, and both ends ping every 25 s.
+        (rel,) = [d for d in docs(platform("apps/networking/traefik/release.yaml")) if d["kind"] == "HelmRelease"]
+        args = rel["spec"]["values"]["additionalArguments"]
+        self.assertIn("--entryPoints.websecure.transport.respondingTimeouts.readTimeout=1h", args)
+        for a in args:
+            self.assertNotRegex(a, r"websecure\.transport\.respondingTimeouts\.(writeTimeout|idleTimeout)")
+            self.assertNotRegex(a, r"websecure\.http\.middlewares")  # e.g. a buffering one
+
+    def test_docs_describe_the_hub(self):
+        text = platform("docs/agentbox.md").read_text()
+        self.assertIn("\n## Federation\n", text)
+        s = text.split("\n## Federation\n", 1)[1].split("\n## ", 1)[0]
+        for needle in ("TETHER_SATELLITES", "andrew-gamingpc", "tether-app.apj.dev",
+                       "/v1/federation/", "readTimeout", "dropped", "v0.3.6",
+                       "agentbox-tether-satellite-andrew-gamingpc", "tether-proxy.md"):
+            self.assertIn(needle, s)
+
+
+class TetherProxyCa(unittest.TestCase):
+    def setUp(self):
+        _, self.objs = objects()
+        self.sts = statefulset(self.objs)
+        self.pod = self.sts["spec"]["template"]["spec"]
+        (self.c,) = self.pod["containers"]
+
+    def test_client_ca_is_the_reflected_server_secrets_ca_crt(self):
+        # No pasted CA ConfigMap: only sshd's authorized key, the pinned host key and the
+        # lifeos-user-push script.
+        cms = by_kind(self.objs, "ConfigMap")
+        self.assertEqual([c["metadata"]["name"] for c in cms], ["agentbox-ssh-authorized-keys", "agentbox-git-ssh-known-hosts", "agentbox-lifeos-user-push"], "no pasted CA ConfigMap")
+        for cm in cms:
+            self.assertNotIn("BEGIN CERTIFICATE", str(cm.get("data", {})))
+        vols = {v["name"]: v for v in self.pod["volumes"]}
+        (vol,) = [v for v in vols.values() if v.get("secret", {}).get("secretName") == SERVER_SECRET]
+        (m,) = [m for m in self.c["volumeMounts"] if m["name"] == vol["name"]]
+        ca = [i for i in vol["secret"]["items"] if i["key"] == "ca.crt"]
+        self.assertEqual(len(ca), 1)
+        env = {e["name"]: e.get("value") for e in self.c["env"]}
+        self.assertEqual(env["TETHER_PROXY_CLIENT_CA"], f"{m['mountPath']}/{ca[0]['path']}")
+
+    def test_the_ca_secret_is_never_referenced(self):
+        for obj in self.objs + handoff_objects():
+            if obj["kind"] == "Secret":
+                self.assertNotEqual(obj["metadata"]["name"], "tether-proxy-ca")
+        for v in self.pod["volumes"]:
+            self.assertNotEqual(v.get("secret", {}).get("secretName"), "tether-proxy-ca", v["name"])
+            self.assertNotEqual(v.get("secret", {}).get("secretName"), "tether-proxy-client-tls", v["name"])
+            for src in v.get("projected", {}).get("sources", []):
+                self.assertNotEqual(src.get("secret", {}).get("name"), "tether-proxy-ca")
+        self.assertNotRegex(yaml.safe_dump_all(self.objs), r"secretKeyRef:\s*\n\s*key: \S+\s*\n\s*name: tether-proxy-ca")
+
+    def test_nothing_here_reflects_into_agentbox(self):
+        for path in (DEPLOY / "k8s").rglob("*.yaml"):
+            self.assertNotIn("reflector.v1.k8s.emberstack.com", path.read_text(), path)
+
+    def test_only_tetherd_server_tls_is_reflected_into_agentbox(self):
+        pki = platform("apps/networking/traefik-tether-mtls/certificates.yaml")
+        hits = []
+        for path in (PLATFORM / "apps").rglob("*.yaml"):
+            for line in path.read_text().splitlines():
+                if "reflector.v1.k8s.emberstack.com" in line and "agentbox" in line:
+                    hits.append((path, line.strip()))
+        self.assertEqual({p for p, _ in hits}, {pki})
+        self.assertEqual(len(hits), 2, hits)  # the allowed and auto namespace lists
+        (cert,) = [d for d in yaml.safe_load_all(pki.read_text())
+                   if d and d["kind"] == "Certificate" and "secretTemplate" in d["spec"]]
+        self.assertEqual(cert["spec"]["secretName"], SERVER_SECRET)
+
+
+class KubectlReadonly(unittest.TestCase):
+    def test_the_base_leaves_it_out_and_the_k3s2_entries_deploy_it(self):
+        kus = yaml.safe_load((BASE / "kustomization.yaml").read_text())
+        self.assertNotIn("kubectl-readonly", " ".join(kus["resources"] + kus.get("components", [])))
+        for entry in ("k3s2/live", "k3s2/lab"):
+            (flux,) = docs(FLUX / entry / "agentbox.yaml")
+            overlay = ROOT / flux["spec"]["path"]
+            comps = yaml.safe_load((overlay / "kustomization.yaml").read_text())["components"]
+            self.assertIn("../components/kubectl-readonly", comps, entry)
+        # prod's API is not k3s2's: no reader there.
+        comps = yaml.safe_load((PROD / "kustomization.yaml").read_text()).get("components", [])
+        self.assertNotIn("../components/kubectl-readonly", comps)
+
+    def test_read_only_and_never_secrets(self):
+        # The ClusterRole is the platform's now; deploy/PLATFORM-HANDOFF.md carries it.
+        objs = handoff_objects()
+        (role,) = by_kind(objs, "ClusterRole")
+        self.assertEqual(role["metadata"]["name"], "agentbox-reader")
+        for rule in role["rules"]:
+            self.assertTrue(set(rule["verbs"]) <= {"get", "list", "watch"}, rule)
+            self.assertNotIn("*", rule["resources"], rule)
+            self.assertNotIn("*", rule["apiGroups"], rule)
+            self.assertNotIn("secrets", rule["resources"], rule)
+            self.assertFalse({"pods/exec", "pods/attach", "pods/portforward"} & set(rule["resources"]), rule)
+        (binding,) = by_kind(objs, "ClusterRoleBinding")
+        self.assertEqual(binding["roleRef"]["name"], "agentbox-reader")
+        self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": "agentbox-reader", "namespace": "agentbox"}])
+        (sa,) = docs(READER / "rbac.yaml")
+        self.assertEqual((sa["kind"], sa["metadata"]["name"]), ("ServiceAccount", "agentbox-reader"))
+        self.assertIs(sa["automountServiceAccountToken"], False)
+
+    @needs_kustomize
+    def test_token_only_at_its_own_path(self):
+        for overlay in (LIVE, LAB):
+            pod = statefulset(build(overlay))["spec"]["template"]["spec"]
+            (c,) = pod["containers"]
+            self.assertEqual(pod["serviceAccountName"], "agentbox-reader")
+            self.assertIs(pod["automountServiceAccountToken"], False)
+            vols = {v["name"]: v for v in pod["volumes"]}
+            token_vols = [n for n, v in vols.items()
+                          if any("serviceAccountToken" in s for s in v.get("projected", {}).get("sources", []))]
+            self.assertEqual(len(token_vols), 1)
+            (m,) = [m for m in c["volumeMounts"] if m["name"] == token_vols[0]]
+            self.assertEqual(m["mountPath"], "/var/run/secrets/agentbox-reader")
+            self.assertIs(m.get("readOnly"), True)
+            env = {e["name"]: e.get("value") for e in c["env"]}
+            self.assertEqual(env["KUBECONFIG"], "/var/run/secrets/agentbox-reader/kubeconfig")
+
+
+class FluxWiring(unittest.TestCase):
+    """The entry directories (homelab-gitops docs/flux-tenants.md §App repo layout)."""
+
+    def test_leaf_kustomization(self):
+        for entry, path in ENTRIES.items():
+            with self.subTest(entry=entry):
+                (flux,) = docs(FLUX / entry / "agentbox.yaml")
+                self.assertEqual(flux["apiVersion"], "kustomize.toolkit.fluxcd.io/v1")
+                self.assertEqual(flux["kind"], "Kustomization")
+                # No namespace: the entry's targetNamespace sets it.
+                self.assertEqual(flux["metadata"], {"name": "agentbox"})
+                spec = flux["spec"]
+                self.assertEqual(spec["serviceAccountName"], "flux-tenant")
+                self.assertEqual(spec["path"], path)
+                self.assertIs(spec["prune"], True)
+                self.assertIs(spec["wait"], False)
+                self.assertEqual(spec["timeout"], "5m0s")
+                self.assertEqual(spec["sourceRef"], {"kind": "GitRepository", "name": "flux-tenant"})
+                self.assertNotIn("dependsOn", spec)
+                self.assertTrue((ROOT / path / "kustomization.yaml").is_file())
+
+    def test_listed(self):
+        for entry in ENTRIES:
+            kus = yaml.safe_load((FLUX / entry / "kustomization.yaml").read_text())
+            self.assertEqual(kus["resources"], ["agentbox.yaml"], entry)
+        self.assertEqual(sorted(str(p.relative_to(FLUX).parent) for p in FLUX.rglob("kustomization.yaml")),
+                         sorted(ENTRIES))
+
+    def test_one_name_in_both_k3s2_channels(self):
+        # The stub moving k3s2 from live to lab then updates one Kustomization's path;
+        # a different name would make the entry prune the old one and everything it applied.
+        names = {docs(FLUX / e / "agentbox.yaml")[0]["metadata"]["name"] for e in ("k3s2/live", "k3s2/lab")}
+        self.assertEqual(names, {"agentbox"})
+
+
+def peer_ns(peer):
+    return peer.get("namespaceSelector", {}).get("matchLabels", {}).get("kubernetes.io/metadata.name")
+
+
+def ports(rule):
+    return {(p["protocol"], p["port"]) for p in rule.get("ports", [])}
+
+
+def egress_cidrs():
+    """{cidr: port} for every `name(hosts)=cidr+cidr:port` entry in §Decisions egress-cidrs."""
+    out = {}
+    for entry in decision("egress-cidrs").split(", "):
+        m = re.fullmatch(r"[\w.+-]+(?:\([^)]*\))?=([\d./+]+):(\d+)", entry)
+        if m and "(optional)" not in entry:
+            for cidr in m.group(1).split("+"):
+                out[cidr] = int(m.group(2))
+    return out
+
+
+class Containment(unittest.TestCase):
+    def setUp(self):
+        _, objs = objects()
+        self.pols = {p["metadata"]["name"]: p for p in by_kind(objs, "NetworkPolicy")}
+
+    def agentbox_rules(self, direction):
+        out = []
+        for p in self.pols.values():
+            sel = p["spec"]["podSelector"]
+            if sel in ({}, {"matchLabels": {"app": "agentbox"}}):
+                out += p["spec"].get(direction, [])
+        return out
+
+    def test_all_in_the_agentbox_namespace(self):
+        self.assertTrue(self.pols)
+        for p in self.pols.values():
+            self.assertEqual(p["metadata"]["namespace"], "agentbox")
+            self.assertEqual(p["apiVersion"], "networking.k8s.io/v1")
+
+    def test_default_deny_both_ways(self):
+        deny = self.pols["default-deny"]["spec"]
+        self.assertEqual(deny, {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]})
+
+    def test_dns_to_coredns_only(self):
+        dns = self.pols["allow-dns"]["spec"]
+        (rule,) = dns["egress"]
+        (peer,) = rule["to"]
+        self.assertEqual(peer_ns(peer), "kube-system")
+        self.assertEqual(peer["podSelector"], {"matchLabels": {"k8s-app": "kube-dns"}})
+        self.assertEqual(ports(rule), {("UDP", 53), ("TCP", 53)})
+
+    def test_every_decided_cidr_and_nothing_else(self):
+        want = egress_cidrs()
+        self.assertIn("160.79.104.0/23", want)
+        got = {}
+        for rule in self.agentbox_rules("egress"):
+            for peer in rule["to"]:
+                if "ipBlock" in peer:
+                    self.assertNotIn("except", peer["ipBlock"])
+                    for proto, port in ports(rule):
+                        self.assertEqual(proto, "TCP")
+                        got[peer["ipBlock"]["cidr"]] = port
+        self.assertEqual(got, want)
+
+    def test_google_apis_for_gemini_cli(self):
+        # 142.250.0.0/15 (Go modules) does not hold these hosts: they sit in 172.217/16,
+        # 173.194/16 and 192.178/15. IPv4 only: the policy names no IPv6 block.
+        want = {"172.217.0.0/16": 443, "173.194.0.0/16": 443, "192.178.0.0/15": 443}
+        got = egress_cidrs()
+        for cidr, port in want.items():
+            self.assertEqual(got.get(cidr), port)
+        self.assertIn("accounts.google.com", decision("egress-cidrs"))
+
+    def test_in_cluster_backends_by_selector_and_target_port(self):
+        # kube-router matches after DNAT: backend pod and target port, not the Service.
+        want = {
+            ("traefik", None, 8443),
+            ("traefik", None, 8444),
+            ("forgejo", None, 2222),
+            ("observability", (("app.kubernetes.io/component", "gateway"), ("app.kubernetes.io/name", "loki")), 8080),
+        }
+        got = set()
+        for rule in self.agentbox_rules("egress"):
+            for peer in rule["to"]:
+                ns = peer_ns(peer)
+                if ns is None or ns == "kube-system":
+                    continue
+                labels = peer.get("podSelector", {}).get("matchLabels")
+                key = tuple(sorted(labels.items())) if labels else None
+                for _, port in ports(rule):
+                    got.add((ns, key, port))
+        self.assertEqual(got, want)
+
+    def test_no_lan_and_no_apiserver_in_the_base(self):
+        for rule in self.agentbox_rules("egress"):
+            for peer in rule["to"]:
+                cidr = peer.get("ipBlock", {}).get("cidr", "")
+                self.assertFalse(cidr.startswith(("10.", "192.168.", "172.16.", "0.0.0.0")), cidr)
+            self.assertNotIn(("TCP", 6443), ports(rule))
+            self.assertTrue(rule.get("ports"), "every egress rule names its ports")
+
+    def test_ingress_7443_from_traefik_only(self):
+        rules = self.agentbox_rules("ingress")
+        self.assertEqual(len(rules), 1)
+        (rule,) = rules
+        self.assertEqual([peer_ns(p) for p in rule["from"]], ["traefik"])
+        self.assertEqual(ports(rule), {("TCP", 7443)})
+
+    def test_header_names_each_cidr_its_host_date_and_drift(self):
+        text = (BASE / "networkpolicy.yaml").read_text()
+        header = text.split("apiVersion:", 1)[0]
+        for host in ("api.anthropic.com", "proxy.golang.org", "sum.golang.org", "registry.npmjs.org",
+                     "git.apj.dev", "git-ssh.apj.dev", "oauth2.googleapis.com", "accounts.google.com",
+                     "www.googleapis.com", "cloudcode-pa.googleapis.com", "generativelanguage.googleapis.com"):
+            self.assertIn(host, header)
+        self.assertIn("2026-11-08", header)
+        self.assertIn("2026-11-16", header)
+        self.assertIn("drift", header.lower())
+        self.assertIn("dig", header)
+        for cidr in egress_cidrs():
+            self.assertIn(cidr, header)
+
+    def test_listed_in_the_kustomization(self):
+        kus = yaml.safe_load((BASE / "kustomization.yaml").read_text())
+        for f in ("networkpolicy.yaml", "pdb.yaml"):
+            self.assertIn(f, kus["resources"])
+        # The PriorityClass is cluster-scoped: the platform's (Resilience).
+        self.assertNotIn("priorityclass.yaml", kus["resources"])
+
+
+@needs_kustomize
+class ContainmentKubectlOverlay(unittest.TestCase):
+    def test_apiserver_egress_only_with_the_overlay(self):
+        servers = [c.split("/")[0] for c in decision("egress-cidrs").split("kube-apiserver(optional)=")[1]
+                   .split(":")[0].split(",")]
+        want = {"192.168.10." + s.rsplit(".", 1)[-1] + "/32" for s in servers}
+        for overlay in (LIVE, LAB):
+            pols = by_kind(build(overlay), "NetworkPolicy")
+            api = [p for p in pols if p["metadata"]["name"] == "agentbox-apiserver"]
+            self.assertEqual(len(api), 1)
+            spec = api[0]["spec"]
+            self.assertEqual(spec["podSelector"], {"matchLabels": {"app": "agentbox"}})
+            (rule,) = spec["egress"]
+            self.assertEqual({p["ipBlock"]["cidr"] for p in rule["to"]}, want)
+            self.assertEqual(ports(rule), {("TCP", 6443)})
+        for path in (BASE, PROD):
+            self.assertFalse([p for p in by_kind(build(path), "NetworkPolicy") if p["metadata"]["name"] == "agentbox-apiserver"])
+
+
+class Resilience(unittest.TestCase):
+    def setUp(self):
+        _, self.objs = objects()
+
+    def test_pdb_blocks_every_eviction(self):
+        (pdb,) = by_kind(self.objs, "PodDisruptionBudget")
+        self.assertEqual(pdb["metadata"]["name"], "agentbox")
+        self.assertEqual(pdb["spec"], {"maxUnavailable": 0, "selector": {"matchLabels": {"app": "agentbox"}}})
+
+    def test_pdb_header_explains_the_drain_and_the_reboot_script(self):
+        header = (BASE / "pdb.yaml").read_text().split("apiVersion:", 1)[0]
+        for words in ("kubectl drain", "rolling-reboot.sh", "120", "SKIP_DRAIN", "scale"):
+            self.assertIn(words, header)
+
+    def test_priorityclass_above_default_below_system_and_never_preempts(self):
+        (pc,) = by_kind(handoff_objects(), "PriorityClass")
+        self.assertEqual(pc["metadata"]["name"], "agentbox")
+        self.assertGreater(pc["value"], 0)
+        self.assertLess(pc["value"], 1_000_000_000)
+        self.assertEqual(pc["preemptionPolicy"], "Never")
+        self.assertIs(pc["globalDefault"], False)
+        self.assertEqual(statefulset(self.objs)["spec"]["template"]["spec"]["priorityClassName"], "agentbox")
+
+    def test_priorityclass_stays_cluster_scoped(self):
+        (pc,) = by_kind(handoff_objects(), "PriorityClass")
+        self.assertNotIn("namespace", pc["metadata"])
+        self.assertFalse(by_kind(self.objs, "PriorityClass"))
+
+
+def alert_routing():
+    """homelab-gitops tests/tdd/test_velero_alert_routing.py, loaded by path (both repos
+    call their test package `tests`)."""
+    path = platform("tests/tdd/test_velero_alert_routing.py")
+    spec = importlib.util.spec_from_file_location("homelab_velero_alert_routing", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class Alerts(unittest.TestCase):
+    def setUp(self):
+        (self.rule_obj,) = docs(ALERTS / "rules.yaml")
+        self.rules = {r["alert"]: r for g in self.rule_obj["spec"]["groups"] for r in g["rules"]}
+
+    def test_picked_up_by_prometheus(self):
+        self.assertEqual(self.rule_obj["kind"], "PrometheusRule")
+        # The overlay's namespace (agentbox), no longer observability.
+        self.assertNotIn("namespace", self.rule_obj["metadata"])
+        self.assertEqual(self.rule_obj["metadata"]["labels"], {"release": "kube-prometheus-stack"})
+        self.assertEqual(yaml.safe_load((ALERTS / "kustomization.yaml").read_text())["resources"], ["rules.yaml"])
+
+    def test_prometheus_reads_rules_from_every_namespace(self):
+        # The chart's default: any namespace, by the release label. Narrowing either
+        # selector would silently drop this rule now that it lives in agentbox.
+        text = platform("apps/observability/kube-prometheus-stack/release.yaml").read_text()
+        self.assertNotIn("ruleNamespaceSelector", text)
+        self.assertNotIn("ruleSelectorNilUsesHelmValues: false", text)
+
+    def test_restarting(self):
+        expr = " ".join(self.rules["AgentboxRestarting"]["expr"].split())
+        self.assertIn('increase(kube_pod_container_status_restarts_total{namespace="agentbox"}[1h]) > 2', expr)
+
+    def test_volume_filling_is_the_node_disk(self):
+        rule = self.rules["AgentboxVolumeFilling"]
+        expr = " ".join(rule["expr"].split())
+        self.assertIn("kubelet_volume_stats_", expr)
+        self.assertIn('namespace="agentbox"', expr)
+        self.assertIn('persistentvolumeclaim="home-agentbox-0"', expr)
+        self.assertIn("0.8", expr)
+        # local-path reports the node's rootfs, not the claim (docs/agentbox.md §10).
+        self.assertIn("node disk", rule["annotations"]["summary"])
+
+    def test_reach_a_person(self):
+        mod = alert_routing()
+        route = mod.alertmanager_route()
+        for name, rule in self.rules.items():
+            self.assertIn(rule["labels"]["severity"], {"warning", "critical"}, name)
+            self.assertIn("ntfy", mod.receivers_for(rule["labels"], route), name)
+            self.assertIn("description", rule["annotations"], name)
+
+    def test_on_k3s2_only(self):
+        # Was a leaf Flux Kustomization dependsOn observability-kube-prometheus-stack. A
+        # tenant can't depend on a platform object; the CRD is there on k3s2, and prod
+        # has none, so only the k3s2 overlays take the component.
+        for overlay, want in ((LIVE, True), (LAB, True), (PROD, False)):
+            comps = yaml.safe_load((overlay / "kustomization.yaml").read_text()).get("components", [])
+            self.assertIs("../components/alerts" in comps, want, overlay)
+
+
+# --- herdr machine: sshd for the PC's herdr (docs/agentbox.md §herdr machine) -------------
+# tests/test_sshd_config.py pins sshd_config itself (and runs `sshd -T`); these pin how
+# the workload and the RBAC use it. The values the workload depends on, as that file sets them:
+SSHD = {"port": "2222", "listenaddress": "127.0.0.1",
+        "authorizedkeysfile": "/etc/agentbox/ssh/authorized_keys"}
+SSH_PC = "agentbox-ssh-pc"
+SSH_PC_TOKEN = "agentbox-ssh-pc-token"
+SSH_KEYS_CM = "agentbox-ssh-authorized-keys"
+KEY_TYPES = ("ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-nistp256 ", "ecdsa-sha2-nistp384 ",
+             "ecdsa-sha2-nistp521 ", "sk-ssh-ed25519@openssh.com ")
+
+
+def sshd_directive(name):
+    return SSHD[name.lower()]
+
+
+class SshdWorkload(unittest.TestCase):
+    def setUp(self):
+        _, self.objs = objects()
+        self.sts = statefulset(self.objs)
+        self.pod = self.sts["spec"]["template"]["spec"]
+        (self.c,) = self.pod["containers"]
+
+    def test_sshd_values_match_sshd_config(self):
+        conf = {}
+        for line in (ROOT / "sshd_config").read_text().splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2 and not line.lstrip().startswith("#"):
+                conf.setdefault(parts[0].lower(), parts[1].strip())
+        for k, v in SSHD.items():
+            self.assertEqual(conf.get(k), v, k)
+
+    def test_listens_on_loopback_and_nothing_publishes_it(self):
+        self.assertEqual(sshd_directive("ListenAddress"), "127.0.0.1")
+        port = int(sshd_directive("Port"))
+        self.assertNotIn(port, [p["containerPort"] for p in self.c.get("ports", [])])
+        for svc in by_kind(self.objs, "Service"):
+            self.assertEqual(svc["spec"].get("type", "ClusterIP"), "ClusterIP", svc["metadata"]["name"])
+            for p in svc["spec"]["ports"]:
+                self.assertNotIn(port, (p["port"], p.get("targetPort")), svc["metadata"]["name"])
+        for kind in ("Ingress", "IngressRoute", "IngressRouteTCP", "Gateway", "TCPRoute"):
+            self.assertFalse(by_kind(self.objs, kind), kind)
+
+    def test_no_network_policy_admits_it(self):
+        port = int(sshd_directive("Port"))
+        for pol in by_kind(self.objs, "NetworkPolicy"):
+            for rule in pol["spec"].get("ingress", []):
+                self.assertNotIn(("TCP", port), ports(rule), pol["metadata"]["name"])
+
+    def test_authorized_keys_come_from_the_configmap_read_only(self):
+        mount_dir, name = sshd_directive("AuthorizedKeysFile").rsplit("/", 1)
+        (m,) = [m for m in self.c["volumeMounts"] if m["mountPath"] == mount_dir]
+        self.assertIs(m.get("readOnly"), True)
+        # A directory mount: a subPath mount never sees a ConfigMap update.
+        self.assertNotIn("subPath", m)
+        vol = {v["name"]: v for v in self.pod["volumes"]}[m["name"]]
+        self.assertEqual(vol["configMap"]["name"], SSH_KEYS_CM)
+        self.assertEqual(vol["configMap"]["items"], [{"key": "authorized_keys", "path": name}])
+
+    def test_configmap_holds_one_public_key_at_most(self):
+        (cm,) = [o for o in by_kind(self.objs, "ConfigMap") if o["metadata"]["name"] == SSH_KEYS_CM]
+        self.assertEqual(set(cm["data"]), {"authorized_keys"})
+        text = cm["data"]["authorized_keys"]
+        self.assertNotIn("PRIVATE KEY", text)
+        keys = [l for l in text.splitlines() if l.strip() and not l.lstrip().startswith("#")]
+        self.assertLessEqual(len(keys), 1, "sshd accepts only andrew-gamingpc's key")
+        for line in keys:
+            # Key type first: no options (from=, command=, permitopen=, ...).
+            self.assertTrue(line.startswith(KEY_TYPES), line)
+
+
+class SshPcRbac(unittest.TestCase):
+    """The PC's token may port-forward to agentbox-0 and do nothing else."""
+
+    def setUp(self):
+        _, self.objs = objects()
+
+    def named(self, kind, name, objs=None):
+        (o,) = [o for o in by_kind(self.objs if objs is None else objs, kind) if o["metadata"]["name"] == name]
+        return o
+
+    def test_role_is_get_the_pod_and_portforward_it_by_name_only(self):
+        role = self.named("Role", SSH_PC)
+        self.assertEqual(role["metadata"]["namespace"], "agentbox")
+        rules = sorted((tuple(r["apiGroups"]), tuple(r["resources"]), tuple(r["resourceNames"]), tuple(r["verbs"]))
+                       for r in role["rules"])
+        self.assertEqual(rules, [
+            (("",), ("pods",), ("agentbox-0",), ("get",)),
+            (("",), ("pods/portforward",), ("agentbox-0",), ("create",)),
+        ])
+
+    def test_no_role_here_grants_exec_attach_secrets_or_wildcards(self):
+        for role in by_kind(self.objs, "Role"):
+            for rule in role["rules"]:
+                self.assertFalse({"pods/exec", "pods/attach", "secrets", "*"} & set(rule["resources"]), rule)
+                self.assertNotIn("*", rule["verbs"], rule)
+                self.assertNotIn("*", rule["apiGroups"], rule)
+        self.assertFalse(by_kind(self.objs, "ClusterRole") or by_kind(self.objs, "ClusterRoleBinding"))
+
+    def test_binding_is_the_role_to_the_service_account(self):
+        rb = self.named("RoleBinding", SSH_PC)
+        self.assertEqual(rb["roleRef"], {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": SSH_PC})
+        self.assertEqual(rb["subjects"], [{"kind": "ServiceAccount", "name": SSH_PC, "namespace": "agentbox"}])
+
+    def test_service_account_mounts_no_token_and_no_pod_uses_it(self):
+        self.assertIs(self.named("ServiceAccount", SSH_PC).get("automountServiceAccountToken"), False)
+        pod = statefulset(self.objs)["spec"]["template"]["spec"]
+        self.assertNotEqual(pod.get("serviceAccountName"), SSH_PC)
+
+    def test_token_secret_is_an_empty_request(self):
+        # The platform's now (a tenant carries no Secret): deploy/PLATFORM-HANDOFF.md.
+        self.assertFalse(by_kind(self.objs, "Secret"))
+        tok = self.named("Secret", SSH_PC_TOKEN, handoff_objects())
+        self.assertEqual(tok["type"], "kubernetes.io/service-account-token")
+        self.assertEqual(tok["metadata"]["annotations"]["kubernetes.io/service-account.name"], SSH_PC)
+        self.assertNotIn("data", tok)
+        self.assertNotIn("stringData", tok)
+
+    def test_the_pods_own_reader_overlay_cannot_read_the_token(self):
+        (role,) = by_kind(handoff_objects(), "ClusterRole")
+        for rule in role["rules"]:
+            self.assertNotIn("secrets", rule["resources"])
+
+    def test_proxy_port_forwards_to_sshds_port_and_never_execs(self):
+        text = platform("scripts/agentbox_ssh_proxy/proxy.py").read_text()
+        self.assertIn('"port-forward", "--address", "127.0.0.1"', text)
+        self.assertIn(f'default={sshd_directive("Port")}', text)
+        self.assertNotIn('"exec"', text)
+
+
+class ProdKubeconfigHome(unittest.TestCase):
+    """From homelab-gitops test_agentbox_prod_kubeconfig.py: the export writes onto
+    agentbox-0's home volume, wherever this repo mounts it."""
+
+    def test_targets_agentbox_0s_home_volume(self):
+        export = platform("scripts/prod-bootstrap/export-agentbox-kubeconfig.sh").read_text()
+        dest = re.search(r'^DEST="\$\{DEST:-(.+)\}"', export, re.M).group(1)
+        _, objs = objects()
+        c = statefulset(objs)["spec"]["template"]["spec"]["containers"][0]
+        home = next(m["mountPath"] for m in c["volumeMounts"] if m["name"] == "home")
+        self.assertEqual(dest, f"{home}/.kube/prod-k3s")
+        self.assertIn("-n agentbox exec -i agentbox-0 -c agentbox -- ", export)
+
+
+# --- New with the move ---------------------------------------------------------------------
+
+def keyed(objs):
+    return {(o["kind"], o["metadata"]["name"]): o for o in objs}
+
+
+PLATFORM_KEPT = {("Namespace", "agentbox"), ("PriorityClass", "agentbox"),
+                 ("ClusterRole", "agentbox-reader"), ("ClusterRoleBinding", "agentbox-reader"),
+                 ("Secret", "agentbox-ssh-pc-token")}
+
+
+@needs_kustomize
+class RenderParity(unittest.TestCase):
+    """deploy/k8s/agentbox renders what homelab-gitops services-agentbox applies today,
+    object for object, so the swap adopts the running objects instead of replacing them."""
+
+    def test_live_overlay_equals_todays_render(self):
+        old_dir = platform("apps/services/agentbox-kubectl-readonly")
+        if not old_dir.is_dir():
+            self.skipTest("homelab-gitops no longer holds apps/services/agentbox (swapped)")
+        old = keyed(build(old_dir))
+        for key, rule in keyed(build(platform("apps/observability/agentbox-alerts"))).items():
+            rule["metadata"]["namespace"] = NAMESPACE  # the one move
+            old[key] = rule
+        self.assertEqual({k for k in old if k[0] in {"Namespace", "PriorityClass", "ClusterRole",
+                                                     "ClusterRoleBinding", "Secret"}}, PLATFORM_KEPT)
+        handed = keyed(handoff_objects())
+        for key in PLATFORM_KEPT:
+            want = old.pop(key)
+            if key[0] != "Namespace":  # the stub makes the Namespace, with labels of its own
+                want = {k: v for k, v in want.items()}
+                got = dict(handed[key])
+                if "metadata" in got and "namespace" not in got["metadata"] and "namespace" in want["metadata"]:
+                    got["metadata"] = dict(got["metadata"], namespace=want["metadata"]["namespace"])
+                self.assertEqual(got, want, key)
+        new = keyed(build(LIVE))
+        self.assertEqual(set(new), set(old))
+        for key in old:
+            self.assertEqual(new[key], old[key], key)
+
+
+@needs_kustomize
+class Overlays(unittest.TestCase):
+    def setUp(self):
+        self.live, self.lab, self.prod = (build(p) for p in (LIVE, LAB, PROD))
+
+    def sts(self, objs):
+        return statefulset(objs)
+
+    def test_lab_is_live_with_the_lab_image(self):
+        # Same instance and objects; only the image component differs.
+        live, lab = keyed(self.live), keyed(self.lab)
+        self.assertEqual(set(live), set(lab))
+        for key in live:
+            if key != ("StatefulSet", "agentbox"):
+                self.assertEqual(live[key], lab[key], key)
+        a, b = (yaml.safe_dump(self.sts(x)) for x in (self.live, self.lab))
+        strip = lambda s: re.sub(rf"image: {re.escape(IMAGE)}:\S+", "image: X", s)
+        self.assertEqual(strip(a), strip(b))
+
+    def test_the_statefulset_identity_is_the_same_everywhere(self):
+        # Names, selectors, serviceName and the claim's name are what the swap (and a
+        # restore between clusters) depends on.
+        ref = self.sts(self.live)
+        for objs in (self.lab, self.prod):
+            s = self.sts(objs)
+            self.assertEqual(s["metadata"]["name"], "agentbox")
+            self.assertEqual(s["metadata"]["namespace"], NAMESPACE)
+            self.assertEqual(s["spec"]["selector"], ref["spec"]["selector"])
+            self.assertEqual(s["spec"]["serviceName"], ref["spec"]["serviceName"])
+            self.assertEqual(s["spec"]["replicas"], 1)
+            self.assertEqual([v["metadata"]["name"] for v in s["spec"]["volumeClaimTemplates"]], ["home"])
+            self.assertEqual(s["spec"]["template"]["metadata"]["labels"], ref["spec"]["template"]["metadata"]["labels"])
+
+    def test_every_namespaced_object_in_agentbox_and_nothing_cluster_scoped(self):
+        for objs in (self.live, self.lab, self.prod):
+            for o in objs:
+                self.assertEqual(o["metadata"].get("namespace"), NAMESPACE, (o["kind"], o["metadata"]["name"]))
+                self.assertNotIn(o["kind"], {"Namespace", "PriorityClass", "ClusterRole",
+                                             "ClusterRoleBinding", "Secret"})
+
+    def test_each_env_name_once_in_every_render(self):
+        for objs in (self.live, self.lab, self.prod):
+            pod = self.sts(objs)["spec"]["template"]["spec"]
+            for c in pod["containers"] + pod.get("initContainers", []):
+                names = [e["name"] for e in c.get("env", [])]
+                self.assertEqual(len(names), len(set(names)), c["name"])
+
+
+@needs_kustomize
+class Prod(unittest.TestCase):
+    def setUp(self):
+        self.objs = build(PROD)
+        self.sts = statefulset(self.objs)
+        self.pod = self.sts["spec"]["template"]["spec"]
+
+    def test_waits_for_a_node_s1_labels(self):
+        # cpx21 nodes can't hold 8Gi/14Gi; no prod node carries this label until S1.
+        self.assertEqual(self.pod["nodeSelector"], {"homelab.apj.dev/agentbox": "true"})
+        self.assertNotIn("affinity", self.pod)
+
+    def test_resources_are_k3s2s(self):
+        (c,) = self.pod["containers"]
+        self.assertEqual(c["resources"], {"requests": {"cpu": "500m", "memory": "8Gi"},
+                                          "limits": {"cpu": "4", "memory": "14Gi"}})
+
+    def test_home_on_hcloud_volumes(self):
+        (vct,) = self.sts["spec"]["volumeClaimTemplates"]
+        self.assertEqual(vct["metadata"]["name"], "home")
+        self.assertEqual(vct["spec"]["storageClassName"], "hcloud-volumes")
+        self.assertEqual(vct["spec"]["accessModes"], ["ReadWriteOnce"])
+        self.assertEqual(vct["spec"]["resources"]["requests"]["storage"], "80Gi")
+
+    def test_egress_anywhere_but_the_metadata_ip(self):
+        pols = keyed(by_kind(self.objs, "NetworkPolicy"))
+        egress = pols[("NetworkPolicy", "agentbox-egress")]["spec"]
+        self.assertEqual(egress["podSelector"], {"matchLabels": {"app": "agentbox"}})
+        self.assertEqual(egress["egress"], [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0",
+                                                                  "except": ["169.254.169.254/32"]}}]}])
+        # default-deny, DNS and the 7443 ingress stay as on k3s2.
+        live = keyed(by_kind(build(LIVE), "NetworkPolicy"))
+        for name in ("default-deny", "allow-dns", "agentbox-ingress"):
+            self.assertEqual(pols[("NetworkPolicy", name)], live[("NetworkPolicy", name)], name)
+        self.assertNotIn(("NetworkPolicy", "agentbox-apiserver"), pols)
+
+    def test_no_alerts_and_no_reader(self):
+        kinds = {o["kind"] for o in self.objs}
+        self.assertNotIn("PrometheusRule", kinds)
+        names = {o["metadata"]["name"] for o in self.objs}
+        self.assertFalse({"agentbox-reader", "agentbox-reader-kubeconfig"} & names)
+
+    def test_the_handoff_says_it_cannot_schedule_yet(self):
+        text = HANDOFF.read_text()
+        self.assertIn("cannot schedule until stream S1", text)
+        self.assertIn("homelab.apj.dev/agentbox", text)
+        self.assertIn("cannot schedule yet", (PROD / "values.yaml").read_text().lower())
+
+
+class ImagePins(unittest.TestCase):
+    """The channel components CI moves (deploy/channel.py pin)."""
+
+    def pin(self, channel):
+        kus = yaml.safe_load((DEPLOY / f"k8s/components/image-{channel}/kustomization.yaml").read_text())
+        self.assertEqual(kus["kind"], "Component")
+        (img,) = kus["images"]
+        self.assertEqual(img["name"], IMAGE)
+        self.assertEqual(set(img), {"name", "newTag", "digest"})
+        self.assertRegex(img["digest"], rf"^{DIGEST}$")
+        return img
+
+    def test_live_is_a_release(self):
+        self.assertRegex(self.pin("live")["newTag"], r"^v\d+\.\d+\.\d+$")
+
+    def test_lab_is_a_release_or_a_commit(self):
+        self.assertRegex(self.pin("lab")["newTag"], r"^(v\d+\.\d+\.\d+|sha-[0-9a-f]{7})$")
+
+    def test_each_overlay_takes_one_channel(self):
+        for overlay, channel in ((LIVE, "live"), (LAB, "lab"), (PROD, "live")):
+            comps = yaml.safe_load((overlay / "kustomization.yaml").read_text())["components"]
+            self.assertEqual([c for c in comps if "/image-" in c], [f"../components/image-{channel}"], overlay)
+
+
+if __name__ == "__main__":
+    unittest.main()

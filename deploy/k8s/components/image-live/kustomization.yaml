@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+# The live channel's image: the latest release. On deploy/live the release workflow
+# (.forgejo/workflows/release.yml) rewrites newTag and digest to the version it
+# promoted, in one generated commit (deploy/channel.py pin). On main it is the last
+# release, kept by hand only so main renders and lints. Never edit it on a deploy branch.
+images:
+  - name: git.apj.dev/lordmuffin/agentbox
+    newTag: v0.3.65
+    digest: sha256:13a8bb7ccfd4fd01ea47482e816e7b7bbaaead6dd6c0a4482858e8a28571aaf3

@@ -1,0 +1,16 @@
+# tetherd's proxy listener (--proxy-addr $POD_IP:7443), mutual TLS against the
+# tether-proxy-ca client CA. The tether.apj.dev / tether.lab.apj.dev route reaches
+# it through an ExternalName Service in namespace tether
+# (apps/services/tether/service.yaml). Port 7443 only.
+apiVersion: v1
+kind: Service
+metadata:
+  name: agentbox
+spec:
+  selector:
+    app: agentbox
+  ports:
+    - name: https
+      port: 7443
+      targetPort: https
+      protocol: TCP

@@ -1,0 +1,18 @@
+# The prod agentbox instance, live channel (decision D1). Applied by the tenant entry
+# flux-tenant in namespace agentbox on prod-k3s once the platform adds
+# clusters/prod/tenants/agentbox.yaml. Until stream S1's capacity exists agentbox-0 stays
+# Pending (deploy/k8s/agentbox-prod/values.yaml), so the stub should wait for S1.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: agentbox
+spec:
+  serviceAccountName: flux-tenant
+  interval: 10m0s
+  timeout: 5m0s
+  path: ./deploy/k8s/agentbox-prod
+  prune: true
+  wait: false
+  sourceRef:
+    kind: GitRepository
+    name: flux-tenant

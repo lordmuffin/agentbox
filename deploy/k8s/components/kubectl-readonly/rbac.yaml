@@ -1,0 +1,10 @@
+# The read-only identity's ServiceAccount. What it may read is the cluster-scoped
+# ClusterRole and ClusterRoleBinding agentbox-reader (read-only, and never Secrets, exec,
+# attach or port-forward), which the platform owns: a tenant may not create
+# cluster-scoped objects. Their exact manifests are in deploy/PLATFORM-HANDOFF.md.
+# Without them the token authenticates and every read is Forbidden.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agentbox-reader
+automountServiceAccountToken: false

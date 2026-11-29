@@ -1,0 +1,18 @@
+# prod egress: anywhere except the cloud metadata service. Replaces the base's k3s2
+# allowlist (named k3s2 backends: traefik, forgejo, loki pods, and CIDRs drawn for the
+# home network). 169.254.169.254 is the Hetzner metadata endpoint, which hands out the
+# server's user data, and with it cloud-init secrets, to anything that asks; the
+# platform lint (flux_tenant_lint `metadata-egress`) rejects a prod 0.0.0.0/0 without
+# this except. default-deny, allow-dns and the 7443 ingress from Traefik stay as in base.
+#
+# For the reviewer (deploy/PLATFORM-HANDOFF.md §Prod): 0.0.0.0/0 also matches the prod
+# nodes' private network and, with kube-router, other pods' IPs. Narrow it once the
+# prod destinations are known.
+- op: replace
+  path: /spec/egress
+  value:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32

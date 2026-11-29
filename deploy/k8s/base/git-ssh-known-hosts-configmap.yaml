@@ -1,0 +1,19 @@
+# The pinned host key of git-ssh.apj.dev (Forgejo's built-in SSH server, the MetalLB VIP
+# 192.168.10.27 of forgejo/forgejo-ssh, port 22 -> 2222; not behind Traefik). A public
+# value, so a ConfigMap in git. Mounted (optional) at
+# /run/secrets/agentbox/git-ssh-known-hosts/known_hosts; the entrypoint
+# (agentbox >= 0.3.10) installs it as ~/.ssh/known_hosts and git then checks the host.
+#
+# Forgejo's Go SSH server offers only an RSA host key, so ssh-keyscan -t ed25519,ecdsa
+# prints nothing. Taken with ssh-keyscan on 2026-11-13:
+#   4096 SHA256:98OO23BA6KrOM6bSBsqb0g50i6QBPU8CU4orq0Gs5Dk (RSA)
+# which is the fingerprint docs/agentbox.md recorded on 2026-11-08. Verify it against
+# the server (Forgejo's host key) before trusting it; if Forgejo's host key is ever
+# regenerated, update the line here.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agentbox-git-ssh-known-hosts
+data:
+  known_hosts: |
+    git-ssh.apj.dev ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC0nuZ308hgufkjcEvLKp/KPnZ6SGOoTjpuRitMxNBEt8VY4pxR/AegKt3bPKHOyK78i+xppkl0YSb1UyyWehNl9lWR46014LCwux4hvR/9G38N4XDpaoSco4PnL5GOLa7Q4h8zZoJtwH3kbSJMM3HWsE7D9ch+tglxU5IeF/7ZU/0A6Qpnvc9MCxuBdqrrKnexYgAgokXSdm4agpxLQcqABq+0vSdX3fweFOq+YWvmL/s/YdBa85qbErVRP7jwgjEs/X1jUjt4CxBYTOe6SBYJuqEwuopXsL/vxKWv1d80Wev7fO3HQVFeEFAhGJhXgTnxK/M+OeDTbpW8c+fAVQR4KF8XrXbdifXjxjscDD6L/FQrZ+d7/JbazoShX+EUsVJxtoQXRFWTG2pEY6pliSVsDwySE3Cf90u47tMHdi2tqeegKesIuSCxyqSaIR8NdipKhv9tm53p9ex4FIyO/VwHlaVTme6TvqPceAX1AlD8rd774zXwXp2n8r7/fBV1U6EsNPls+VflEbqDEd2Cv2zb6DZnTXq+KhhuKvFgXT3XffXPIROo8lDC+TNwkZRaaFUtEf+56dY7tR1P1T8T6obkg48V+XFNsR6tNSQQoE4ClZkvOhBKgdidCpUxzuguJIE7jBBRj1mgZi8LTEpIId4CzbcY10WCjunr4zAu9sDimw==

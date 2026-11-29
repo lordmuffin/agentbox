@@ -3,12 +3,16 @@
 The container image behind the `agentbox` StatefulSet on k3s2: herdr, herd, Claude Code,
 Gemini CLI, Copilot CLI and tetherd in one image, plus the entrypoint that resumes herd plans after a restart.
 
-- Image: `git.apj.dev/lordmuffin/agentbox:v<VERSION>` (Forgejo build) and `ghcr.io/lordmuffin/agentbox:v<VERSION>` (GitHub build), linux/amd64 only.
-- Built by `.forgejo/workflows/build.yml` on the in-cluster buildkitd. A push to `main`
-  that changes the image (i.e. a merged PR) builds it, and so does a dispatch. It never overwrites a
-  tag: a push whose version is already published skips the build, and a dispatch fails.
-- The workload, its secrets and the operator doc live in lordmuffin/homelab-gitops:
-  `apps/services/agentbox/` and `docs/agentbox.md`.
+- Image: `git.apj.dev/lordmuffin/agentbox:sha-<7>` for every `main` commit and
+  `:v<VERSION>` for a release (Forgejo), plus `ghcr.io/lordmuffin/agentbox:v<VERSION>` from
+  the GitHub mirror's build. linux/amd64 only.
+- Built by `.forgejo/workflows/build.yml` on the in-cluster buildkitd, which also moves the
+  `deploy/lab` branch; `.forgejo/workflows/release.yml` turns a `v<VERSION>` tag into the
+  release image and moves `deploy/live` ([deploy/README.md](deploy/README.md)).
+- The workload's manifests and Flux entries are in [deploy/](deploy/): this repo is a Flux
+  tenant of lordmuffin/homelab-gitops, which keeps the cluster-scoped objects and the
+  operator doc (`docs/agentbox.md`). Until the platform swaps to the tenant
+  (`deploy/PLATFORM-HANDOFF.md`), k3s2 still runs homelab-gitops' `apps/services/agentbox/`.
 
 ## Git over ssh
 
@@ -223,10 +227,13 @@ first.
 ## Bumping
 
 1. Change the pin and its sha256 in the `Dockerfile`, or change the scripts.
-2. Bump `VERSION` in the same commit. A change to the scripts alone needs a bump too.
-3. Merge to `main` and wait for the build to push `v<VERSION>`.
-4. Only then bump the StatefulSet's image tag in homelab-gitops. A pin ahead of its
-   image leaves `agentbox-0` in `ImagePullBackOff`.
+2. Merge to `main`. The build pushes `sha-<7>` and moves `deploy/lab` to it.
+3. To release, bump `VERSION` in a PR, merge it, and once `deploy/lab` has that commit push
+   the tag `v<VERSION>` on it. `release.yml` retags lab's image and moves `deploy/live`
+   ([deploy/README.md](deploy/README.md) §Release flow).
+4. Until homelab-gitops swaps to the tenant, k3s2 still runs the StatefulSet pin in
+   homelab-gitops `apps/services/agentbox/`: bump it there to the new `v<VERSION>@<digest>`
+   by hand, as before. A pin ahead of its image leaves `agentbox-0` in `ImagePullBackOff`.
 
 ## Tests
 
@@ -236,7 +243,9 @@ first.
 `tests/test_resume_shell.py` the entrypoint's resume step against a fake herdr (the cap
 and the herd tabs; needs `jq`), `tests/test_prune_sessions.py` which restored agent
 bindings survive a prune, and
-`tests/test_image.py` holds the Dockerfile, entrypoint and workflow to their rules.
+`tests/test_image.py` holds the Dockerfile, entrypoint and workflows to their rules, and
+`tests/deploy/` the Kubernetes manifests (with `HOMELAB_GITOPS=<checkout>` and `kustomize`
+for the checks that read platform files or render; see [deploy/README.md](deploy/README.md)).
 
 ## Actions secrets
 

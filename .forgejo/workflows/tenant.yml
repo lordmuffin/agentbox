@@ -1,0 +1,70 @@
+name: Flux tenant
+
+# The platform's checks on this repo's Flux tenant tree (deploy/), before Flux sees it
+# (homelab-gitops docs/flux-tenants.md §Guardrails 3):
+#
+#   - scripts/flux_tenant_lint from homelab-gitops, for k3s2 and prod: no cluster-scoped
+#     kinds, no Secrets, no cross-namespace refs, pinned images, metadata-IP egress on prod,
+#     kubeconform against the Flux CRD schemas.
+#   - tests/deploy/ with HOMELAB_GITOPS set, so the tests that read platform files (the
+#     tether ingress, Traefik, docs/agentbox.md §Decisions, today's render) run instead of
+#     skipping.
+#
+# homelab-gitops is pinned to a commit, not a branch, so a rule change there can't turn
+# this repo red with no change here. Bump HOMELAB_GITOPS_SHA on purpose (and read what
+# changed in scripts/flux_tenant_lint/). It is a private repo: SOURCE_READ_TOKEN
+# (Forgejo user agentbox-build, Read on it, the same secret the image build uses) reaches
+# git only as a header, never in a URL or .git/config.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  HOMELAB_GITOPS_SHA: 8157a8e6536689c53d86f471629001be2db0ec82
+
+jobs:
+  tenant-lint:
+    name: Tenant lint and deploy tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          path: app
+
+      - name: Checkout homelab-gitops at the pinned commit
+        env:
+          SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
+        run: |
+          [ -n "$SOURCE_READ_TOKEN" ] || { echo "::error::Actions secret SOURCE_READ_TOKEN is not set"; exit 1; }
+          git init -q homelab-gitops
+          git -C homelab-gitops -c http.extraHeader="Authorization: token $SOURCE_READ_TOKEN" \
+            fetch -q --depth 1 https://git.apj.dev/lordmuffin/homelab-gitops.git "$HOMELAB_GITOPS_SHA"
+          git -C homelab-gitops -c advice.detachedHead=false checkout -q FETCH_HEAD
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned kustomize + kubeconform
+        working-directory: homelab-gitops
+        run: |
+          bash scripts/tdd/install-tools.sh
+          echo "$PWD/.tools/bin" >> "$GITHUB_PATH"
+          python3 -m pip install --quiet 'PyYAML==6.0.3'
+
+      - name: Flux tenant lint
+        working-directory: homelab-gitops
+        run: |
+          python3 -m scripts.flux_tenant_lint --cluster k3s2 --root ../app
+          python3 -m scripts.flux_tenant_lint --cluster prod --root ../app
+
+      - name: Deploy tests against the platform
+        working-directory: app
+        env:
+          HOMELAB_GITOPS: ${{ github.workspace }}/homelab-gitops
+        run: python3 -m unittest discover -s tests/deploy -t . -v

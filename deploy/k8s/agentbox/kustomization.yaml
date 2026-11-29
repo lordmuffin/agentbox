@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# k3s2, live channel: what homelab-gitops services-agentbox applies today
+# (apps/services/agentbox-kubectl-readonly), with the latest release's image. Applied by
+# deploy/flux/k3s2/live/. Its render equals today's minus the objects the platform keeps
+# (tests/deploy/test_agentbox.py renders both).
+namespace: agentbox
+resources:
+  - ../base
+components:
+  - ../components/kubectl-readonly
+  - ../components/alerts
+  - ../components/image-live

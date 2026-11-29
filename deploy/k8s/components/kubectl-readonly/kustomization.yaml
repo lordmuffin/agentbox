@@ -1,0 +1,23 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+# A read-only Kubernetes identity for sessions that inspect k3s2 (kubectl
+# get/describe/logs, flux get). k3s2 only: the API server addresses in
+# networkpolicy-apiserver.yaml are k3s2's. Was homelab-gitops
+# apps/services/agentbox-kubectl-readonly/, which k3s2 ran; both k3s2 overlays include it.
+# To turn it off, drop it from those overlays: prune removes the ServiceAccount, the
+# ConfigMap and the policy (the platform's ClusterRole and binding stay until it removes them).
+#
+# The token is a projected, hour-long, audience-default ServiceAccount token at
+# /var/run/secrets/agentbox-reader/, never the standard serviceaccount path
+# (automountServiceAccountToken stays false), and KUBECONFIG points kubectl at it.
+# Egress to the API servers comes from networkpolicy-apiserver.yaml, here only
+# (homelab-gitops docs/agentbox.md §7, §Containment).
+resources:
+  - rbac.yaml
+  - kubeconfig-configmap.yaml
+  - networkpolicy-apiserver.yaml
+patches:
+  - path: statefulset-patch.yaml
+    target:
+      kind: StatefulSet
+      name: agentbox

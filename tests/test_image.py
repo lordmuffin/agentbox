@@ -9,8 +9,10 @@ Ported from homelab-gitops tests/tdd/test_agentbox.py when the image moved here.
   pulled by every node.
 - It runs as `agent`, uid/gid 1000, because the PVC mounted at /home/agent is
   owned by that uid (fsGroup 1000).
-- The GitHub workflow publishes ghcr.io/lordmuffin/agentbox:v<VERSION> and the Forgejo
-  one git.apj.dev/lordmuffin/agentbox:v<VERSION>; both refuse to overwrite a tag, so VERSION and the StatefulSet's tag move together.
+- The GitHub workflow publishes ghcr.io/lordmuffin/agentbox:v<VERSION> and refuses to
+  overwrite a tag. The Forgejo build publishes git.apj.dev/lordmuffin/agentbox:sha-<7> for
+  every main commit and moves deploy/lab; release.yml retags the image lab ran as
+  v<VERSION> (never overwriting one) and moves deploy/live (deploy/README.md).
 """
 import os
 import re
@@ -29,6 +31,8 @@ VERSION = ROOT / "VERSION"
 ENTRYPOINT = ROOT / "entrypoint.sh"
 WORKFLOW = ROOT / ".forgejo/workflows/build.yml"
 TESTS = ROOT / ".forgejo/workflows/test.yml"
+RELEASE = ROOT / ".forgejo/workflows/release.yml"
+TENANT = ROOT / ".forgejo/workflows/tenant.yml"
 GH_WORKFLOW = ROOT / ".github/workflows/build.yml"
 IMAGE = "ghcr.io/lordmuffin/agentbox"  # the GitHub build
 FORGEJO_IMAGE = "git.apj.dev/lordmuffin/agentbox"
@@ -789,15 +793,31 @@ class BuildWorkflow(unittest.TestCase):
         self.text = WORKFLOW.read_text()
         self.on = triggers(self.wf)
 
+    def build_job(self):
+        return self.wf["jobs"]["build-and-push-buildkit"]
+
     def test_builds_on_push_to_main_and_dispatch(self):
         self.assertIn("workflow_dispatch", self.on)
         self.assertEqual(self.on["push"]["branches"], ["main"])
         self.assertNotIn("pull_request", self.on)
 
-    def test_publishes_the_image_at_v_version(self):
+    def test_every_push_to_main_reaches_lab(self):
+        # No paths-ignore: a deploy/-only merge must move deploy/lab too. What keeps that
+        # cheap is the input key below, not skipping the workflow.
+        self.assertNotIn("paths-ignore", self.on["push"])
+        self.assertNotIn("paths", self.on["push"])
+
+    def test_publishes_the_commit_image_at_sha_7(self):
+        # The lab channel's image is the commit's own; v<VERSION> is release.yml's retag.
         self.assertIn(f"IMAGE: {FORGEJO_IMAGE}", self.text)
-        self.assertIn("tr -d '[:space:]' < VERSION", self.text)
-        self.assertIn('tag=v$(', self.text)
+        self.assertIn('tag=sha-${GITHUB_SHA::7}', self.text)
+        self.assertNotIn('tag=v$(', self.text)
+
+    def test_retags_instead_of_rebuilding_when_no_input_changed(self):
+        self.assertIn("key=ctx-$(python3 deploy/channel.py key HEAD)", self.text)
+        self.assertIn("Retag an image with the same inputs", [s.get("name") for s in self.build_job()["steps"]])
+        # A build pushes both names, so the next commit with the same inputs finds it.
+        self.assertIn('\\"name=$IMAGE:${{ steps.version.outputs.tag }},$IMAGE:${{ steps.version.outputs.key }}\\"', self.text)
 
     def test_builds_the_repo_root_for_amd64_only(self):
         self.assertIn("--local context=. --local dockerfile=.", self.text)
@@ -806,6 +826,20 @@ class BuildWorkflow(unittest.TestCase):
     def test_refuses_to_overwrite_a_tag(self):
         self.assertIn("git.apj.dev/v2/lordmuffin/agentbox/manifests/", self.text)
         self.assertIn("already exists", self.text)
+        steps = {s.get("name"): s for s in self.build_job()["steps"]}
+        self.assertEqual(steps["Build and push"]["if"], "steps.tag.outputs.action == 'build'")
+
+    def test_moves_deploy_lab_after_the_build(self):
+        job = self.wf["jobs"]["move-lab"]
+        self.assertEqual(job["needs"], "build-and-push-buildkit")
+        self.assertEqual(job["permissions"], {"contents": "write"})
+        self.assertEqual(self.wf["permissions"], {"contents": "read"})
+        run = "\n".join(s.get("run", "") for s in job["steps"])
+        self.assertIn('deploy/channel.py pin deploy/k8s/components/image-lab "$TAG" "$DIGEST"', run)
+        self.assertIn('git push --force origin "HEAD:refs/heads/deploy/lab"', run)
+        # Only the lab pin: deploy/live is release.yml's alone.
+        self.assertNotIn("deploy/live", run)
+        self.assertNotIn("image-live", run)
 
     def test_hands_the_read_token_to_buildctl_as_a_secret(self):
         self.assertIn("${{ secrets.SOURCE_READ_TOKEN }}", self.text)
@@ -818,16 +852,17 @@ class BuildWorkflow(unittest.TestCase):
         for name in re.findall(r"secrets\.([A-Za-z0-9_]+)", self.text):
             self.assertNotRegex(name, r"^(FORGEJO|GITEA|GITHUB)_", name)
 
-    def test_one_job_on_a_k3s2_runner_pod(self):
+    def test_every_job_on_a_k3s2_runner_pod(self):
         # buildkitd's NetworkPolicy admits only the forgejo-runner namespace, and
         # runner-01 also offers self-hosted.
-        (job,) = self.wf["jobs"].values()
-        self.assertIn(job["runs-on"], ("docker", "ubuntu-latest"))
+        self.assertEqual(set(self.wf["jobs"]), {"build-and-push-buildkit", "move-lab"})
+        for job in self.wf["jobs"].values():
+            self.assertIn(job["runs-on"], ("docker", "ubuntu-latest"))
 
     def test_unit_tests_run_before_the_build(self):
-        (job,) = self.wf["jobs"].values()
-        names = [s.get("name", "") for s in job["steps"]]
+        names = [s.get("name", "") for s in self.build_job()["steps"]]
         self.assertLess(names.index("Unit and static tests"), names.index("Build and push"))
+        self.assertLess(names.index("Unit and static tests"), names.index("Retag an image with the same inputs"))
 
     def test_talks_mtls_to_the_cluster_builder(self):
         for needle in (ADDR, "--tlscacert", "--tlscert", "--tlskey",
@@ -838,6 +873,91 @@ class BuildWorkflow(unittest.TestCase):
         m = re.search(r"buildkit-(v[\d.]+)\.linux-amd64\.tar\.gz", self.text)
         self.assertTrue(m)
         self.assertRegex(self.text, rf"[0-9a-f]{{64}}  buildkit-{re.escape(m[1])}\.linux-amd64")
+
+
+class ReleaseWorkflow(unittest.TestCase):
+    """release.yml: a v<VERSION> tag promotes lab's image to live, never rebuilding."""
+
+    def setUp(self):
+        self.text = RELEASE.read_text()
+        self.wf = yaml.safe_load(self.text)
+        self.on = triggers(self.wf)
+        (self.job,) = self.wf["jobs"].values()
+        self.run = "\n".join(s.get("run", "") for s in self.job["steps"])
+
+    def test_runs_on_a_release_tag_or_a_dispatch_with_one(self):
+        self.assertEqual(self.on["push"], {"tags": ["v*"]})
+        self.assertIs(self.on["workflow_dispatch"]["inputs"]["tag"]["required"], True)
+        self.assertNotIn("pull_request", self.on)
+
+    def test_the_tag_is_semver_on_main_and_matches_version(self):
+        self.assertIn("^v[0-9]+\\.[0-9]+\\.[0-9]+$", self.run)
+        self.assertIn('git show "$commit:VERSION"', self.run)
+        self.assertIn('git merge-base --is-ancestor "$commit" origin/main', self.run)
+
+    def test_waits_until_lab_has_the_commit(self):
+        names = [s.get("name") for s in self.job["steps"]]
+        self.assertLess(names.index("Wait until lab has run it"), names.index("Give lab's image the release tag"))
+        self.assertIn("git fetch -q origin deploy/lab", self.run)
+        self.assertIn("merge-base --is-ancestor", self.run)
+
+    def test_retags_and_never_builds(self):
+        self.assertNotIn("buildctl", self.text)
+        self.assertNotIn("docker build", self.text)
+        self.assertIn("-X PUT", self.run)
+        self.assertIn("git.apj.dev/v2/lordmuffin/agentbox/manifests", self.run)
+
+    def test_refuses_to_overwrite_a_release_tag(self):
+        self.assertIn("already exists", self.run)
+        self.assertIn("Refusing to overwrite", self.run)
+
+    def test_moves_deploy_live_with_the_live_pin(self):
+        self.assertEqual(self.job["permissions"], {"contents": "write"})
+        self.assertIn("deploy/channel.py pin deploy/k8s/components/image-live", self.run)
+        self.assertIn('git push --force origin "HEAD:refs/heads/deploy/live"', self.run)
+        self.assertNotIn("deploy/lab\"", self.run)
+        self.assertNotIn("image-lab", self.run)
+
+    def test_secret_names_forgejo_accepts(self):
+        for name in re.findall(r"secrets\.([A-Za-z0-9_]+)", self.text):
+            self.assertNotRegex(name, r"^(FORGEJO|GITEA|GITHUB)_", name)
+
+    def test_on_a_k3s2_runner_pod(self):
+        self.assertIn(self.job["runs-on"], ("docker", "ubuntu-latest"))
+
+
+class TenantWorkflow(unittest.TestCase):
+    """tenant.yml: the platform's lint and the deploy tests, against pinned homelab-gitops."""
+
+    def setUp(self):
+        self.text = TENANT.read_text()
+        self.wf = yaml.safe_load(self.text)
+        (self.job,) = self.wf["jobs"].values()
+        self.run = "\n".join(s.get("run", "") for s in self.job["steps"])
+
+    def test_runs_on_every_push_and_pr(self):
+        on = triggers(self.wf)
+        self.assertIn("push", on)
+        self.assertIn("pull_request", on)
+
+    def test_homelab_gitops_is_pinned_to_a_commit(self):
+        self.assertRegex(self.wf["env"]["HOMELAB_GITOPS_SHA"], r"^[0-9a-f]{40}$")
+        self.assertIn('"$HOMELAB_GITOPS_SHA"', self.run)
+
+    def test_read_token_is_a_header_never_a_url(self):
+        self.assertIn('http.extraHeader="Authorization: token $SOURCE_READ_TOKEN"', self.run)
+        self.assertNotRegex(self.text, r"https://[^\s\"']*\$\{?\{?\s*(secrets\.|SOURCE_READ_TOKEN)")
+        for name in re.findall(r"secrets\.([A-Za-z0-9_]+)", self.text):
+            self.assertNotRegex(name, r"^(FORGEJO|GITEA|GITHUB)_", name)
+
+    def test_lints_both_clusters(self):
+        for cluster in ("k3s2", "prod"):
+            self.assertIn(f"python3 -m scripts.flux_tenant_lint --cluster {cluster} --root ../app", self.run)
+
+    def test_deploy_tests_see_the_platform(self):
+        (step,) = [s for s in self.job["steps"] if s.get("name") == "Deploy tests against the platform"]
+        self.assertIn("HOMELAB_GITOPS", step["env"])
+        self.assertIn("unittest discover -s tests/deploy", step["run"])
 
 
 class GitHubBuildWorkflow(unittest.TestCase):

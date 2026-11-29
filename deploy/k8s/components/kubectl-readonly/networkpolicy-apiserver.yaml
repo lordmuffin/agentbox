@@ -1,0 +1,22 @@
+# Egress to the API servers, for the read-only kubectl identity only. The
+# `kubernetes` Service DNATs to the five k3s2 servers and kube-router sees the
+# post-DNAT address, so these are the servers themselves (as in
+# apps/private-agents/policies/private-pg.yaml). A new server needs a line here.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agentbox-apiserver
+spec:
+  podSelector:
+    matchLabels:
+      app: agentbox
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock: {cidr: 192.168.10.131/32}
+        - ipBlock: {cidr: 192.168.10.132/32}
+        - ipBlock: {cidr: 192.168.10.133/32}
+        - ipBlock: {cidr: 192.168.10.142/32}
+        - ipBlock: {cidr: 192.168.10.143/32}
+      ports:
+        - {protocol: TCP, port: 6443}
