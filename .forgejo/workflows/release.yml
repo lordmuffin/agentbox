@@ -1,0 +1,120 @@
+name: Release agentbox
+
+# The live channel (deploy/README.md §Release flow; homelab-gitops docs/release-channels.md).
+# A tag v<VERSION> on a main commit promotes what lab already ran:
+#
+#   1. waits until deploy/lab contains the tagged commit (lab has had it),
+#   2. gives that commit's image, sha-<7>, the tag v<VERSION>: a retag, never a rebuild,
+#      so live runs byte-for-byte what lab ran. It refuses to point an existing
+#      v<VERSION> at a different digest,
+#   3. force-moves deploy/live to the tagged commit plus one generated commit that pins
+#      deploy/k8s/components/image-live to v<VERSION>@<digest>.
+#
+# Releasing: bump VERSION in a PR, merge it, wait for build.yml to move deploy/lab, then
+# push the tag on that merge commit: `git tag v$(cat VERSION) <commit> && git push origin
+# v$(cat VERSION)`. The tagged commit's VERSION must say the same version.
+#
+# Rollback of live: dispatch this workflow with an older tag. Its image already exists
+# with the same digest, so only deploy/live moves. Never push deploy/live by hand.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to (re)deploy to live, e.g. v0.3.66"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-agentbox
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: Promote lab's image to live
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      IMAGE: git.apj.dev/lordmuffin/agentbox
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve the tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::$tag is not v<semver>"; exit 1; }
+          git fetch -q --force origin "refs/tags/$tag:refs/tags/$tag"
+          commit=$(git rev-list -n1 "refs/tags/$tag")
+          version=$(git show "$commit:VERSION" | tr -d '[:space:]')
+          [ "v$version" = "$tag" ] || { echo "::error::$tag is on ${commit::7}, whose VERSION is $version"; exit 1; }
+          git merge-base --is-ancestor "$commit" origin/main || { echo "::error::$tag (${commit::7}) is not on main"; exit 1; }
+          { echo "tag=$tag"; echo "commit=$commit"; echo "sha=sha-${commit::7}"; } >> "$GITHUB_OUTPUT"
+
+      - name: Wait until lab has run it
+        run: |
+          # build.yml moves deploy/lab after it builds; give a fresh merge time to get there.
+          for i in $(seq 1 60); do
+            if git fetch -q origin deploy/lab 2>/dev/null \
+               && git merge-base --is-ancestor "${{ steps.tag.outputs.commit }}" FETCH_HEAD; then
+              echo "deploy/lab has ${{ steps.tag.outputs.commit }}"; exit 0
+            fi
+            sleep 30
+          done
+          echo "::error::deploy/lab never reached ${{ steps.tag.outputs.commit }}; is build.yml green for it?"; exit 1
+
+      - name: Give lab's image the release tag
+        id: image
+        env:
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          [ -n "$REGISTRY_TOKEN" ] || { echo "::error::Actions secret REGISTRY_TOKEN is not set"; exit 1; }
+          base=https://git.apj.dev/v2/lordmuffin/agentbox/manifests
+          accept="application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json"
+          # digest_of TAG: the digest, or nothing when the tag doesn't exist.
+          digest_of() {
+            curl -s -I -u "lordmuffin:$REGISTRY_TOKEN" -H "Accept: $accept" "$base/$1" | tr -d '\r' \
+              | awk -F': ' 'NR==1 && $0 !~ / 200/ {exit} tolower($1)=="docker-content-digest"{print $2}'
+          }
+          lab=$(digest_of "${{ steps.tag.outputs.sha }}")
+          rel=$(digest_of "${{ steps.tag.outputs.tag }}")
+          if [ -n "$lab" ] && [ -z "$rel" ]; then
+            ctype=$(curl -fsS -u "lordmuffin:$REGISTRY_TOKEN" -H "Accept: $accept" -D - -o "$RUNNER_TEMP/manifest" \
+              "$base/${{ steps.tag.outputs.sha }}" | tr -d '\r' | awk -F': ' 'tolower($1)=="content-type"{print $2}')
+            curl -fsS -u "lordmuffin:$REGISTRY_TOKEN" -X PUT -H "Content-Type: $ctype" \
+              --data-binary "@$RUNNER_TEMP/manifest" "$base/${{ steps.tag.outputs.tag }}" >/dev/null
+            digest=$lab
+          elif [ -n "$lab" ] && [ "$lab" = "$rel" ]; then
+            digest=$rel   # a rerun or a rollback: the tag is already lab's image
+          elif [ -n "$lab" ]; then
+            echo "::error::agentbox:${{ steps.tag.outputs.tag }} already exists as $rel, not lab's ${{ steps.tag.outputs.sha }} ($lab). Refusing to overwrite it; release the next version."; exit 1
+          elif [ -n "$rel" ]; then
+            # Built before channels (by VERSION, with no sha-<7>): promote it as it is.
+            digest=$rel
+          else
+            echo "::error::neither agentbox:${{ steps.tag.outputs.sha }} nor :${{ steps.tag.outputs.tag }} exists; run build.yml on ${{ steps.tag.outputs.commit }}"; exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "\`$IMAGE:${{ steps.tag.outputs.tag }}@$digest\`" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Pin the live image and force-move deploy/live
+        run: |
+          git checkout -q --detach "${{ steps.tag.outputs.commit }}"
+          python3 deploy/channel.py pin deploy/k8s/components/image-live "${{ steps.tag.outputs.tag }}" "${{ steps.image.outputs.digest }}"
+          git -c user.name=agentbox-ci -c user.email=agentbox-ci@git.apj.dev \
+            commit -q --allow-empty -m "chore(deploy): pin live to ${{ steps.tag.outputs.tag }}" -- deploy/k8s/components/image-live/kustomization.yaml
+          git push --force origin "HEAD:refs/heads/deploy/live"
+          echo "deploy/live is ${{ steps.tag.outputs.tag }} plus its pin." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the manifest copy
+        if: always()
+        run: rm -f "$RUNNER_TEMP/manifest"

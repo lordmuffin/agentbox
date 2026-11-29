@@ -1,29 +1,33 @@
 name: Build agentbox image
 
-# Builds this repo (herdr + herd + Claude Code + tetherd in one image, homelab-gitops
-# docs/agentbox.md §Image) and publishes ghcr.io/lordmuffin/agentbox:v<VERSION>. The
-# StatefulSet in homelab-gitops pins that tag. This workflow refuses to overwrite a
-# tag that already exists, so a change that forgets to bump VERSION fails here
-# instead of silently replacing a running image.
+# The lab channel (deploy/README.md §Release flow; homelab-gitops docs/release-channels.md,
+# docs/flux-tenants.md §Release flow). Every push to main:
+#
+#   1. builds git.apj.dev/lordmuffin/agentbox:sha-<7>, the image of that commit, and
+#   2. force-moves deploy/lab to that commit plus one generated commit that pins
+#      deploy/k8s/components/image-lab to sha-<7>@<digest>.
+#
+# Flux follows deploy/lab wherever a tenant stub points at it. A release never rebuilds:
+# release.yml gives the image lab ran a v<VERSION> tag and moves deploy/live.
+#
+# Building is skipped when nothing the image is made of changed: each build is also tagged
+# ctx-<key>, where the key hashes the image's inputs (deploy/channel.py key: everything but
+# tests, docs, workflows, VERSION and deploy/), and a commit whose key is already built
+# just retags that image as its own sha-<7>. So a deploy/-only merge reaches lab in a
+# minute, with the same digest as before.
 #
 # Forgejo only. The image clones the private lordmuffin/tether and lordmuffin/herd
 # from git.apj.dev, which resolves even in public DNS to a LAN address
 # (192.168.10.20). The read token for those two repos is the SOURCE_READ_TOKEN
 # Actions secret and reaches the Dockerfile only as a BuildKit secret, never as a
-# build arg. A change to only tests, docs or workflows doesn't build: dispatch it.
-# A push that leaves VERSION unchanged finds the tag and skips the build.
-
-# Runs on every push to main (a merged PR) that changes the image, and on manual
-# dispatch. GitHub builds its own copy to ghcr.io from the mirror
+# build arg. GitHub builds its own copy to ghcr.io from the mirror
 # (.github/workflows/build.yml); the two push to different registries.
+#
+# Rollback of lab: dispatch this workflow on an older main commit (Run workflow, then pick
+# the ref). Never push deploy/lab by hand.
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - "tests/**"
-      - "**.md"
-      - ".github/**"
-      - ".forgejo/**"
   workflow_dispatch:
 
 permissions:
@@ -43,18 +47,24 @@ jobs:
     runs-on: ubuntu-latest
     env:
       IMAGE: git.apj.dev/lordmuffin/agentbox
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      digest: ${{ steps.digest.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Read version
-        id: version
-        run: echo "tag=v$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
+      - name: Read version
+        id: version
+        run: |
+          # The commit's own tag. VERSION names a release, which release.yml makes.
+          echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "key=ctx-$(python3 deploy/channel.py key HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Unit and static tests
         run: |
@@ -97,26 +107,41 @@ jobs:
           REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
         run: |
           # Forgejo's container registry takes the token as the basic-auth password.
-          code=$(curl -s -o /dev/null -w '%{http_code}' -I -u "lordmuffin:$REGISTRY_TOKEN" \
-            -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json" \
-            "https://git.apj.dev/v2/lordmuffin/agentbox/manifests/${{ steps.version.outputs.tag }}")
-          case "$code" in
+          # sha-<7> names one commit's image: once pushed it already exists and is never
+          # replaced. A rerun on the same commit only moves deploy/lab again.
+          accept="application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json"
+          code() { curl -s -o /dev/null -w '%{http_code}' -I -u "lordmuffin:$REGISTRY_TOKEN" -H "Accept: $accept" \
+            "https://git.apj.dev/v2/lordmuffin/agentbox/manifests/$1"; }
+          sha=$(code "${{ steps.version.outputs.tag }}")
+          case "$sha" in
+            200) echo "agentbox:${{ steps.version.outputs.tag }} already exists; not rebuilt." | tee -a "$GITHUB_STEP_SUMMARY"
+                 echo "action=none" >> "$GITHUB_OUTPUT"; exit 0 ;;
             404) ;;
-            200)
-              # A push that didn't bump VERSION (a CI-only or docs merge, or a second
-              # merge on the same version) is not an error: the image is already
-              # published. A manual dispatch still fails, so a forgotten bump is loud.
-              if [ "${{ github.event_name }}" = push ]; then
-                echo "agentbox:${{ steps.version.outputs.tag }} already exists; nothing to build." | tee -a "$GITHUB_STEP_SUMMARY"
-                echo "exists=true" >> "$GITHUB_OUTPUT"
-              else
-                echo "::error::agentbox:${{ steps.version.outputs.tag }} already exists. Bump VERSION, then the StatefulSet's image tag in homelab-gitops."; exit 1
-              fi ;;
-            *) echo "::error::git.apj.dev registry answered $code for agentbox:${{ steps.version.outputs.tag }}"; exit 1 ;;
+            *) echo "::error::git.apj.dev registry answered $sha for agentbox:${{ steps.version.outputs.tag }}"; exit 1 ;;
+          esac
+          ctx=$(code "${{ steps.version.outputs.key }}")
+          case "$ctx" in
+            200) echo "action=retag" >> "$GITHUB_OUTPUT" ;;
+            404) echo "action=build" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::git.apj.dev registry answered $ctx for agentbox:${{ steps.version.outputs.key }}"; exit 1 ;;
           esac
 
+      - name: Retag an image with the same inputs
+        if: steps.tag.outputs.action == 'retag'
+        env:
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          # The same bytes under a second tag, so the digest is the earlier build's.
+          base=https://git.apj.dev/v2/lordmuffin/agentbox/manifests
+          accept="application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json"
+          ctype=$(curl -fsS -u "lordmuffin:$REGISTRY_TOKEN" -H "Accept: $accept" -D - -o "$RUNNER_TEMP/manifest" \
+            "$base/${{ steps.version.outputs.key }}" | tr -d '\r' | awk -F': ' 'tolower($1)=="content-type"{print $2}')
+          curl -fsS -u "lordmuffin:$REGISTRY_TOKEN" -X PUT -H "Content-Type: $ctype" \
+            --data-binary "@$RUNNER_TEMP/manifest" "$base/${{ steps.version.outputs.tag }}" >/dev/null
+          echo "No image input changed: \`${{ steps.version.outputs.key }}\` retagged as \`${{ steps.version.outputs.tag }}\`." | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Build and push
-        if: steps.tag.outputs.exists != 'true'
+        if: steps.tag.outputs.action == 'build'
         env:
           DOCKER_CONFIG: ${{ runner.temp }}/docker
         run: |
@@ -140,11 +165,46 @@ jobs:
             --opt platform=linux/amd64 \
             --opt label:org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }} \
             --opt label:org.opencontainers.image.revision=${{ github.sha }} \
-            --output "type=image,name=$IMAGE:${{ steps.version.outputs.tag }},push=true" \
+            --output "type=image,\"name=$IMAGE:${{ steps.version.outputs.tag }},$IMAGE:${{ steps.version.outputs.key }}\",push=true" \
             --metadata-file "$RUNNER_TEMP/metadata.json"
           digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/metadata.json")
           echo "Pushed \`$IMAGE:${{ steps.version.outputs.tag }}@$digest\`" | tee -a "$GITHUB_STEP_SUMMARY"
 
+      - name: Read the digest
+        id: digest
+        env:
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          accept="application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json"
+          digest=$(curl -fsS -I -u "lordmuffin:$REGISTRY_TOKEN" -H "Accept: $accept" \
+            "https://git.apj.dev/v2/lordmuffin/agentbox/manifests/${{ steps.version.outputs.tag }}" \
+            | tr -d '\r' | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}')
+          case "$digest" in sha256:*) ;; *) echo "::error::no digest for agentbox:${{ steps.version.outputs.tag }}"; exit 1 ;; esac
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
       - name: Remove the read token and registry credentials
         if: always()
         run: rm -f "$RUNNER_TEMP/forgejo-read-token" "$RUNNER_TEMP/docker/config.json" "$RUNNER_TEMP/tls/tls.key"
+
+  # Moves deploy/lab. The automatic token pushes it (contents: write); its pushes start no
+  # workflow, so this never loops.
+  move-lab:
+    name: Move deploy/lab
+    needs: build-and-push-buildkit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Pin the lab image and force-move deploy/lab
+        env:
+          TAG: ${{ needs.build-and-push-buildkit.outputs.tag }}
+          DIGEST: ${{ needs.build-and-push-buildkit.outputs.digest }}
+        run: |
+          python3 deploy/channel.py pin deploy/k8s/components/image-lab "$TAG" "$DIGEST"
+          git -c user.name=agentbox-ci -c user.email=agentbox-ci@git.apj.dev \
+            commit -q --allow-empty -m "chore(deploy): pin lab to $TAG" -- deploy/k8s/components/image-lab/kustomization.yaml
+          git push --force origin "HEAD:refs/heads/deploy/lab"
+          echo "deploy/lab is ${GITHUB_SHA::7} plus the pin to \`$TAG@$DIGEST\`." | tee -a "$GITHUB_STEP_SUMMARY"
