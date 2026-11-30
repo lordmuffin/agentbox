@@ -4,8 +4,8 @@ The container image behind the `agentbox` StatefulSet on k3s2: herdr, herd, Clau
 Gemini CLI, Copilot CLI and tetherd in one image, plus the entrypoint that resumes herd plans after a restart.
 
 - Image: `git.apj.dev/lordmuffin/agentbox:sha-<7>` for every `main` commit and
-  `:v<VERSION>` for a release (Forgejo), plus `ghcr.io/lordmuffin/agentbox:v<VERSION>` from
-  the GitHub mirror's build. linux/amd64 only.
+  `:v<VERSION>` for a release. No image is built on GitHub or pushed to GHCR any more.
+  linux/amd64 only.
 - Built by `.forgejo/workflows/build.yml` on the in-cluster buildkitd, which also moves the
   `deploy/lab` branch; `.forgejo/workflows/release.yml` turns a `v<VERSION>` tag into the
   release image and moves `deploy/live` ([deploy/README.md](deploy/README.md)).
@@ -73,7 +73,7 @@ browser CDN. The image carries:
 | pytest for the system python3 (`python3-pytest`) | apt | `make lint`'s `scripts/lint` tests |
 
 The cache is baked by the `jarvis-testenv` stage from jarvis-voice at `JARVIS_VOICE_REF` (a commit
-on its GitHub mirror's main) with the same `uv sync --frozen` its `make deps` runs, and the build
+on its GitHub main) with the same `uv sync --frozen` its `make deps` runs, and the build
 proves it complete with an offline sync of a copy at another path. `UV_OFFLINE=1` is set for every
 process: online, uv revalidates its cached index pages (the editable builds resolve hatchling, uvx
 resolves actionlint-py) and fails when PyPI refuses the connection, so offline is the only mode
@@ -304,8 +304,11 @@ first.
 
 ## Bumping
 
-1. Change the pin and its sha256 in the `Dockerfile`, or change the scripts.
-2. Merge to `main`. The build pushes `sha-<7>` and moves `deploy/lab` to it.
+1. Change the pin and its sha256 in the `Dockerfile`, or change the scripts. The pull request
+   runs the unit tests once (`test.yml`); nothing is built until it merges.
+2. Merge to `main`. `build.yml` runs the unit tests, builds with the registry cache (a bump of
+   tetherd or herd leaves the npm install layer cached), pushes `sha-<7>` and moves `deploy/lab`
+   to it.
 3. To release, bump `VERSION` in a PR, merge it, and once `deploy/lab` has that commit push
    the tag `v<VERSION>` on it. `release.yml` retags lab's image and moves `deploy/live`
    ([deploy/README.md](deploy/README.md) §Release flow).
@@ -317,6 +320,9 @@ first.
 
     python3 -m unittest discover -s tests -t .
 
+CI runs this once per event: on a pull request by `test.yml`, on a push to `main` as the first
+step of `build.yml` (see [CI](#ci)).
+
 `tests/test_resume.py` covers which herd plans the entrypoint resumes,
 `tests/test_resume_shell.py` the entrypoint's resume step against a fake herdr (the cap
 and the herd tabs; needs `jq`), `tests/test_prune_sessions.py` which restored agent
@@ -326,10 +332,42 @@ and `pg_ctl`, and
 `tests/deploy/` the Kubernetes manifests (with `HOMELAB_GITOPS=<checkout>` and `kustomize`
 for the checks that read platform files or render; see [deploy/README.md](deploy/README.md)).
 
+## CI
+
+Forgejo Actions, in `.forgejo/workflows/`. Nothing runs on GitHub.
+
+| Workflow | Runs on | What it does | Timeout |
+|---|---|---|---|
+| `test.yml` | pull request, by hand | the unit tests | 15 min |
+| `tenant.yml` | pull request, by hand | homelab-gitops' tenant lint and `tests/deploy/` | 20 min |
+| `build.yml` `build-and-push-buildkit` | push to `main`, by hand | the unit tests, then the image build (or a retag when nothing the image is made of changed) | 45 min |
+| `build.yml` `move-lab` | after the build | moves `deploy/lab` | 10 min |
+| `release.yml` `promote` | a `v*` tag, by hand | retags lab's image as `v<VERSION>`, moves `deploy/live` | 40 min |
+
+- Tests run once per event. `test.yml` and `tenant.yml` skip a push to `main` because
+  `build.yml` tests it; a branch with no pull request is not tested until one opens. A newer push
+  to the same pull request cancels the run in flight.
+- Image builds import and export a registry cache at `git.apj.dev/lordmuffin/agentbox:buildcache`,
+  so a restarted buildkitd (its local cache is an emptyDir) does not mean a cold build. The
+  export is `mode=min`: only the final image's layers go into the cache. `mode=max` would also
+  cache every intermediate stage, including the clones of the private tether and herd repos, and
+  that package is readable by other signed-in Forgejo users. A missing or failed cache never fails
+  the build. `buildcache` is not a release tag and nothing deploys it.
+- The light lane: `move-lab` and `promote` only run git, curl and `python3 deploy/channel.py`, so
+  they take `runs-on: ${{ vars.LIGHT_RUNNER || 'ubuntu-latest' }}`. With the repository variable
+  `LIGHT_RUNNER=light` they run on the small light runner pod (0.5 CPU, 512 MB); until it is set
+  they run on a full runner as before. The build, `test.yml` and `tenant.yml` stay on full runners.
+- The platform side of this (the runner pods, the cache, the numbers) is homelab-gitops
+  `docs/ci-efficiency.md`.
+
+The Dockerfile can still be built by hand against GitHub (`SOURCE_BASE=https://github.com/lordmuffin`
+and a GitHub token with Contents: read on tether, herd and homelab-gitops as the
+`forgejo_read_token` secret); that is a break-glass build, and no workflow does it.
+
 ## Actions secrets
 
 | Secret | Source |
 |---|---|
 | `BUILDKIT_CA`, `BUILDKIT_CERT`, `BUILDKIT_KEY` | k3s2 Secret `buildkit/buildkit-client-tls` (homelab-gitops `docs/buildkit.md` §Clients). Refresh after cert-manager renews it, next on 2027-09-26. |
-| `REGISTRY_TOKEN` | Forgejo token for user `lordmuffin`, scope `write:package`: the Forgejo build pushes `git.apj.dev/lordmuffin/agentbox`. (`GHCR_TOKEN`, `op://HomeLab/GHCR push token/token`, is now only for the GitHub mirror's build.) |
+| `REGISTRY_TOKEN` | Forgejo token for user `lordmuffin`, scope `write:package`: the Forgejo build pushes `git.apj.dev/lordmuffin/agentbox`, the `buildcache` tag included. `GHCR_TOKEN` is not used anywhere in this repository. |
 | `SOURCE_READ_TOKEN` | `op://HomeLab/agentbox build read token/token`: Forgejo user `agentbox-build`, Read on lordmuffin/tether and lordmuffin/herd, scope `read:repository`. Forgejo refuses secret names that start with `FORGEJO_`. |

@@ -5,15 +5,15 @@ Ported from homelab-gitops tests/tdd/test_agentbox.py when the image moved here.
 - Every FROM is pinned by digest, so a rebuild of the same VERSION gets the same base.
 - tether and herd are private Forgejo repos. The read token for them reaches the
   build only through a BuildKit secret mount (`RUN --mount=type=secret`). An ARG,
-  ENV or COPY would put it in the image's history or a layer, and GHCR images are
+  ENV or COPY would put it in the image's history or a layer, and the image is
   pulled by every node.
 - It runs as `agent`, uid/gid 1000, because the PVC mounted at /home/agent is
   owned by that uid (fsGroup 1000).
-- The GitHub workflow publishes ghcr.io/lordmuffin/agentbox:v<VERSION> and refuses to
-  overwrite a tag. The Forgejo build publishes git.apj.dev/lordmuffin/agentbox:sha-<7> for
+- No GHCR build: the Forgejo build publishes git.apj.dev/lordmuffin/agentbox:sha-<7> for
   every main commit and moves deploy/lab; release.yml retags the image lab ran as
   v<VERSION> (never overwriting one) and moves deploy/live (deploy/README.md).
 """
+import importlib.util
 import os
 import re
 import shutil
@@ -33,8 +33,6 @@ WORKFLOW = ROOT / ".forgejo/workflows/build.yml"
 TESTS = ROOT / ".forgejo/workflows/test.yml"
 RELEASE = ROOT / ".forgejo/workflows/release.yml"
 TENANT = ROOT / ".forgejo/workflows/tenant.yml"
-GH_WORKFLOW = ROOT / ".github/workflows/build.yml"
-IMAGE = "ghcr.io/lordmuffin/agentbox"  # the GitHub build
 FORGEJO_IMAGE = "git.apj.dev/lordmuffin/agentbox"
 SECRET_ID = "forgejo_read_token"
 TOKENISH = re.compile(r"TOKEN|SECRET|PASSWORD|CREDENTIAL|_KEY\b", re.I)
@@ -852,17 +850,55 @@ class BuildWorkflow(unittest.TestCase):
         for name in re.findall(r"secrets\.([A-Za-z0-9_]+)", self.text):
             self.assertNotRegex(name, r"^(FORGEJO|GITEA|GITHUB)_", name)
 
-    def test_every_job_on_a_k3s2_runner_pod(self):
+    def test_buildkit_job_on_a_k3s2_runner_pod_and_move_lab_on_the_light_lane(self):
         # buildkitd's NetworkPolicy admits only the forgejo-runner namespace, and
         # runner-01 also offers self-hosted.
         self.assertEqual(set(self.wf["jobs"]), {"build-and-push-buildkit", "move-lab"})
-        for job in self.wf["jobs"].values():
-            self.assertIn(job["runs-on"], ("docker", "ubuntu-latest"))
+        self.assertIn(self.wf["jobs"]["build-and-push-buildkit"]["runs-on"], ("docker", "ubuntu-latest"))
+        # move-lab only edits a file and pushes a branch, so it takes the light lane.
+        self.assertEqual(self.wf["jobs"]["move-lab"]["runs-on"], LIGHT_RUNS_ON)
 
     def test_unit_tests_run_before_the_build(self):
         names = [s.get("name", "") for s in self.build_job()["steps"]]
         self.assertLess(names.index("Unit and static tests"), names.index("Build and push"))
         self.assertLess(names.index("Unit and static tests"), names.index("Retag an image with the same inputs"))
+
+    def build_command(self):
+        steps = {s.get("name"): s for s in self.build_job()["steps"]}
+        run = steps["Build and push"]["run"].replace("\\\n", " ")
+        (cmd,) = [l for l in run.splitlines() if " build --frontend" in l]
+        return cmd
+
+    def test_the_build_imports_and_exports_the_registry_cache(self):
+        cmd = self.build_command()
+        self.assertIn('--import-cache "type=registry,ref=$IMAGE:buildcache"', cmd)
+        self.assertRegex(cmd, r'--export-cache "type=registry,ref=\$IMAGE:buildcache,[^"]*"')
+
+    def test_the_cache_export_is_min_and_cannot_fail_the_build(self):
+        (opts,) = re.findall(r'--export-cache "([^"]*)"', self.build_command())
+        opts = opts.split(",")
+        self.assertIn("mode=min", opts)
+        self.assertNotIn("mode=max", opts)  # max would export the private clones
+        self.assertIn("ignore-error=true", opts)
+        self.assertIn("image-manifest=true", opts)
+        self.assertIn("oci-mediatypes=true", opts)
+
+    def test_no_other_tag_is_a_cache_ref(self):
+        refs = re.findall(r'ref=([^,"\s]+)', self.build_command())
+        self.assertEqual(refs, ["$IMAGE:buildcache", "$IMAGE:buildcache"])  # import, export
+        self.assertNotRegex(self.text, r"cache-(from|to)")
+
+    def test_buildcache_is_not_a_deployable_or_checked_tag(self):
+        spec = importlib.util.spec_from_file_location("channel_under_test", ROOT / "deploy/channel.py")
+        channel = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(channel)
+        self.assertIsNone(channel.TAG.match("buildcache"))  # v<semver> or sha-<7>
+        # ctx-<key> is 16 hex characters (channel.py key).
+        self.assertIsNone(re.fullmatch(r"ctx-[0-9a-f]{16}", "buildcache"))
+
+    def test_the_cache_adds_no_secret(self):
+        self.assertEqual(set(re.findall(r"secrets\.([A-Za-z0-9_]+)", self.text)),
+                         {"BUILDKIT_CA", "BUILDKIT_CERT", "BUILDKIT_KEY", "REGISTRY_TOKEN", "SOURCE_READ_TOKEN"})
 
     def test_talks_mtls_to_the_cluster_builder(self):
         for needle in (ADDR, "--tlscacert", "--tlscert", "--tlskey",
@@ -922,8 +958,9 @@ class ReleaseWorkflow(unittest.TestCase):
         for name in re.findall(r"secrets\.([A-Za-z0-9_]+)", self.text):
             self.assertNotRegex(name, r"^(FORGEJO|GITEA|GITHUB)_", name)
 
-    def test_on_a_k3s2_runner_pod(self):
-        self.assertIn(self.job["runs-on"], ("docker", "ubuntu-latest"))
+    def test_on_the_light_lane(self):
+        # Polls and retags with curl and git; builds nothing.
+        self.assertEqual(self.job["runs-on"], LIGHT_RUNS_ON)
 
 
 class TenantWorkflow(unittest.TestCase):
@@ -935,10 +972,19 @@ class TenantWorkflow(unittest.TestCase):
         (self.job,) = self.wf["jobs"].values()
         self.run = "\n".join(s.get("run", "") for s in self.job["steps"])
 
-    def test_runs_on_every_push_and_pr(self):
+    def test_runs_on_every_pr_and_by_hand_not_on_push(self):
+        # On purpose, since the once-per-push change: a push to main is covered by build.yml,
+        # and a push to a PR branch by its pull_request run.
         on = triggers(self.wf)
-        self.assertIn("push", on)
         self.assertIn("pull_request", on)
+        self.assertIn("workflow_dispatch", on)
+        self.assertNotIn("push", on)
+
+    def test_newer_push_cancels_the_run_in_flight(self):
+        group = self.wf["concurrency"]
+        self.assertTrue(group["group"].startswith("tenant-"))
+        self.assertIn("github.event.pull_request.number", group["group"])
+        self.assertIs(group["cancel-in-progress"], True)
 
     def test_homelab_gitops_is_pinned_to_a_commit(self):
         self.assertRegex(self.wf["env"]["HOMELAB_GITOPS_SHA"], r"^[0-9a-f]{40}$")
@@ -960,44 +1006,10 @@ class TenantWorkflow(unittest.TestCase):
         self.assertIn("unittest discover -s tests/deploy", step["run"])
 
 
-class GitHubBuildWorkflow(unittest.TestCase):
-    def setUp(self):
-        self.text = GH_WORKFLOW.read_text()
-        self.wf = yaml.safe_load(self.text)
-        self.on = triggers(self.wf)
-        (self.job,) = self.wf["jobs"].values()
-
-    def test_builds_on_push_to_main_and_dispatch(self):
-        self.assertIn("workflow_dispatch", self.on)
-        self.assertEqual(self.on["push"]["branches"], ["main"])
-        for p in ("tests/**", "**.md", ".forgejo/**"):
-            self.assertIn(p, self.on["push"]["paths-ignore"])
-        self.assertNotIn("pull_request", self.on)
-
-    def test_runs_only_on_github(self):
-        self.assertEqual(self.job["if"], "github.server_url == 'https://github.com'")
-
-    def test_publishes_the_image_at_v_version_for_amd64_only(self):
-        self.assertIn(f"IMAGE: {IMAGE}", self.text)
-        self.assertIn("tr -d '[:space:]' < VERSION", self.text)
-        self.assertIn("platforms: linux/amd64", self.text)
-
-    def test_refuses_to_overwrite_a_tag(self):
-        self.assertIn("lordmuffin/agentbox/manifests/", self.text)
-        self.assertIn("already exists", self.text)
-
-    def test_clones_sources_from_github(self):
-        self.assertIn("SOURCE_BASE=https://github.com/lordmuffin", self.text)
-
-    def test_read_token_is_a_buildkit_secret_never_a_build_arg(self):
-        self.assertIn(f"{SECRET_ID}=${{{{ secrets.SOURCE_READ_TOKEN }}}}", self.text)
-        args = self.text.split("build-args:", 1)[1].split("secrets:", 1)[0]
-        self.assertNotRegex(args, TOKENISH)
-
-    def test_unit_tests_run_before_the_build(self):
-        names = [s.get("name", "") for s in self.job["steps"]]
-        self.assertLess(names.index("Unit and static tests"), names.index("Build and push"))
-        self.assertLess(names.index("Refuse to overwrite an existing tag"), names.index("Build and push"))
+class NoGitHubBuild(unittest.TestCase):
+    def test_github_holds_no_workflow_file(self):
+        wf = ROOT / ".github/workflows"
+        self.assertEqual(sorted(wf.iterdir()) if wf.exists() else [], [])
 
 
 class SourceClone(unittest.TestCase):
@@ -1011,12 +1023,103 @@ class SourceClone(unittest.TestCase):
 
 
 class TestWorkflow(unittest.TestCase):
-    def test_runs_on_every_push_and_pr_without_secrets(self):
+    def test_runs_on_every_pr_and_by_hand_without_secrets(self):
+        # On purpose, since the once-per-push change: no `push` trigger. A push to main is
+        # tested by build.yml's first step, a push to a PR branch by the pull_request run.
         text = TESTS.read_text()
-        on = triggers(yaml.safe_load(text))
-        self.assertIn("push", on)
+        wf = yaml.safe_load(text)
+        on = triggers(wf)
         self.assertIn("pull_request", on)
+        self.assertIn("workflow_dispatch", on)
+        self.assertNotIn("push", on)
         self.assertNotIn("${{ secrets.", text)
+
+    def test_newer_push_cancels_the_run_in_flight(self):
+        group = yaml.safe_load(TESTS.read_text())["concurrency"]
+        self.assertTrue(group["group"].startswith("test-"))
+        self.assertIn("github.event.pull_request.number", group["group"])
+        self.assertIs(group["cancel-in-progress"], True)
+
+
+FORGEJO_WORKFLOWS = sorted((ROOT / ".forgejo/workflows").glob("*.yml"))
+UNIT_TEST_COMMAND = "unittest discover -s tests -t ."
+
+
+def fires_on(wf, event, branch=None):
+    """Does a workflow's `on:` start it for this event (and, for a push, this branch)?"""
+    on = triggers(wf)
+    if isinstance(on, str):
+        return on == event
+    if isinstance(on, list):
+        return event in on
+    if event not in on:
+        return False
+    spec = on[event] or {}
+    branches = spec.get("branches")
+    return branch is None or branches is None or branch in branches
+
+
+LIGHT_RUNS_ON = "${{ vars.LIGHT_RUNNER || 'ubuntu-latest' }}"
+
+
+class WorkflowEfficiency(unittest.TestCase):
+    """The unit tests run once per event, and no job can hang a runner."""
+
+    def test_no_workflow_uses_a_bare_light_label(self):
+        # `light` alone has no fallback: with the lane absent the job would wait forever.
+        for path in FORGEJO_WORKFLOWS:
+            for name, job in yaml.safe_load(path.read_text())["jobs"].items():
+                self.assertNotEqual(str(job["runs-on"]).strip(), "light", f"{path.name}:{name}")
+            self.assertNotRegex(path.read_text(), r"runs-on:\s*light\s*$", path.name)
+
+    def test_light_lane_jobs_are_light(self):
+        heavy = ("buildctl", "docker", "unittest", "pip install", "npm", "go")
+        seen = []
+        for path in FORGEJO_WORKFLOWS:
+            for name, job in yaml.safe_load(path.read_text())["jobs"].items():
+                if "LIGHT_RUNNER" not in str(job["runs-on"]):
+                    continue
+                seen.append(f"{path.name}:{name}")
+                self.assertEqual(job["runs-on"], LIGHT_RUNS_ON)
+                self.assertIsInstance(job.get("timeout-minutes"), int, f"{path.name}:{name}")
+                for step in job.get("steps", []):
+                    for word in heavy:
+                        self.assertNotRegex(
+                            step.get("run", ""),
+                            rf"(?<![\w/.-]){re.escape(word)}(?![\w-])",
+                            f"{path.name}:{name} runs {word}",
+                        )
+        self.assertEqual(sorted(seen), ["build.yml:move-lab", "release.yml:promote"])
+
+    def test_every_job_has_a_timeout(self):
+        self.assertTrue(FORGEJO_WORKFLOWS)
+        for path in FORGEJO_WORKFLOWS:
+            for name, job in yaml.safe_load(path.read_text())["jobs"].items():
+                timeout = job.get("timeout-minutes")
+                self.assertIsInstance(timeout, int, f"{path.name}:{name} has no integer timeout-minutes")
+                self.assertNotIsInstance(timeout, bool)
+                self.assertGreater(timeout, 0, f"{path.name}:{name}")
+
+    def test_unit_tests_run_once_per_event(self):
+        for event, branch in (("push", "main"), ("pull_request", None)):
+            runs = []
+            for path in FORGEJO_WORKFLOWS:
+                wf = yaml.safe_load(path.read_text())
+                if not fires_on(wf, event, branch):
+                    continue
+                for name, job in wf["jobs"].items():
+                    if any(UNIT_TEST_COMMAND in s.get("run", "") for s in job.get("steps", [])):
+                        runs.append(f"{path.name}:{name}")
+            self.assertEqual(len(runs), 1, f"{event}: the unit tests run in {runs or 'no job'}")
+
+    def test_fires_on_reads_branch_filters(self):
+        # The helper the test above stands on: a push filter for main must not match a branch.
+        wf = {True: {"push": {"branches": ["main"]}, "workflow_dispatch": None}}
+        self.assertTrue(fires_on(wf, "push", "main"))
+        self.assertFalse(fires_on(wf, "push", "feat/x"))
+        self.assertFalse(fires_on(wf, "pull_request"))
+        self.assertTrue(fires_on({True: {"push": None}}, "push", "feat/x"))
+        self.assertTrue(fires_on({True: ["push"]}, "push", "main"))
 
 
 # --- LifeOS core services (README §LifeOS) ------------------------------------------------
@@ -1279,8 +1382,9 @@ class JarvisVoiceTools(unittest.TestCase):
         self.assertNotIn("--mount=type=secret", runs)
         self.assertIn('checkout --quiet "${JARVIS_VOICE_REF}"', runs)
         self.assertIn('uv python install --no-bin "$(cat server/.python-version)"', runs)
-        for project in ("server", "linux"):
-            self.assertIn(f"(cd {project} && uv sync --frozen)", runs)
+        # linux syncs every extra so the piper-tts cache is baked (1aae097).
+        for project, flags in (("server", ""), ("linux", " --all-extras")):
+            self.assertIn(f"(cd {project} && uv sync --frozen{flags})", runs)
             self.assertIn(f"(cd /tmp/jv-offline/{project} && UV_OFFLINE=1 uv sync --frozen", runs)
         # Baked pinned; then run unpinned and offline, as the pod's Makefile runs it.
         self.assertRegex(self.text, r"ARG ACTIONLINT_PY_VERSION=\d+(\.\d+){3}\n")
@@ -1335,6 +1439,145 @@ class PostgresImage(unittest.TestCase):
         self.assertIn("pg_restore --version | grep -q '(PostgreSQL) 16\\.'", self.final_runs)
         self.assertIn("/usr/lib/postgresql/16/bin/postgres --version", self.final_runs)
         self.assertIn("python3-pytest", self.final_runs)
+
+
+class BuildCache(unittest.TestCase):
+    """Layer order and stage split: a tetherd or herd bump must not redo the npm install, and
+    tetherd must not run tether's own web tests (they run in tether's CI)."""
+
+    # Every version check that used to sit in the npm RUN, with the COPY (or None, for apt) that
+    # brings its binary into the final stage.
+    CHECKS = (
+        ("claude --version", None), ("gemini --version", None), ("copilot --version", None),
+        ("playwright-mcp --version", None), ("node --version", None),
+        ("chromium --version", None),
+        ("herdr --version", "--from=toolchains /out/bin/"),
+        ("herd -h", "--from=herd "),
+        ("tetherd version", "--from=tetherd "),
+        ("fj version", "--from=toolchains /out/bin/"),
+        ("kubectl version --client", "--from=toolchains /out/bin/"),
+        ("netbird version", "--from=toolchains /out/bin/"),
+        ("bun --version", "--from=toolchains /out/bin/"),
+        ("ffmpeg -version", None), ("magick -version", None), ("gh --version", None),
+        ("yt-dlp --version", None),
+        ("uv --version", "--from=toolchains /out/bin/"),
+        ("uvx --version", "--from=toolchains /out/bin/"),
+        ("actionlint -version", "--from=toolchains /out/bin/"),
+        ("uv --no-cache python find 3.12", "--from=jarvis-testenv /opt/uv/python"),
+        ("java -version", "--from=toolchains /opt/jdk-17"),
+        ("pg_dump --version", None), ("pg_restore --version", None),
+        ("psql --version", None), ("/usr/lib/postgresql/16/bin/postgres --version", None),
+        ("python3 -m pytest --version", None),
+        ("go version", "--from=toolchains /usr/local/go"),
+    )
+
+    def setUp(self):
+        self.final = final_stage()
+
+    def index(self, word, needle):
+        """Position in the final stage of the first `word` instruction containing `needle`."""
+        return next(n for n, (i, a) in enumerate(self.final) if i == word and needle in a)
+
+    def npm(self):
+        return self.index("RUN", "npm install -g")
+
+    def test_npm_install_follows_node_and_precedes_every_often_changing_copy(self):
+        npm = self.npm()
+        self.assertGreater(npm, self.index("COPY", "--from=node /opt/node /opt/node"))
+        for needle in ("--from=tetherd", "--from=herd", "--from=testenv", "--from=jarvis-testenv",
+                       "--from=toolchains /opt/jdk-17"):
+            for n, (i, a) in enumerate(self.final):
+                if i == "COPY" and needle in a:
+                    self.assertLess(npm, n, a)
+        # The pin is still there; and node comes from the node stage, not from toolchains.
+        copies = [a for i, a in self.final if i == "COPY"]
+        self.assertNotIn("--from=toolchains /opt/node /opt/node", copies)
+
+    def test_often_changing_copies_come_last_before_the_checks(self):
+        herd, tetherd = self.index("COPY", "--from=herd"), self.index("COPY", "--from=tetherd")
+        self.assertLess(herd, tetherd)
+        for n, (i, a) in enumerate(self.final):
+            if i == "COPY" and "--from=" in a and "--from=herd" not in a and "--from=tetherd" not in a:
+                self.assertLess(n, herd, a)
+
+    def test_no_file_copied_after_npm_is_a_name_the_npm_install_creates(self):
+        # npm's global bins are claude, gemini, copilot, playwright-mcp and playwright-core; the
+        # COPYs that follow it must not overwrite them. herd installs bin/herd and share/herd.
+        npm_bins = {"claude", "gemini", "copilot", "playwright-mcp", "playwright-core"}
+        text = DOCKERFILE.read_text()
+        fetched = set(re.findall(r"/out/bin/(\w[\w-]*)", text))
+        self.assertTrue(fetched)
+        self.assertFalse(fetched & npm_bins, fetched & npm_bins)
+        for i, a in self.final:
+            if i == "COPY":
+                self.assertNotIn(a.split()[-1].rsplit("/", 1)[-1], npm_bins, a)
+
+    def test_every_check_is_in_a_final_stage_run_after_the_copy_that_brings_its_binary(self):
+        runs = [(n, a) for n, (i, a) in enumerate(self.final) if i == "RUN"]
+        for check, source in self.CHECKS:
+            where = [n for n, a in runs if check in a]
+            self.assertTrue(where, f"no final-stage RUN checks {check!r}")
+            if source is not None:
+                copies = [n for n, (i, a) in enumerate(self.final) if i == "COPY" and source in a]
+                self.assertTrue(copies, source)
+                self.assertGreater(min(where), max(copies), check)
+
+    def test_the_npm_run_checks_only_what_it_installed(self):
+        run = self.final[self.npm()][1]
+        for check in ("claude --version", "gemini --version", "copilot --version",
+                      "playwright-mcp --version", "node --version", "npm cache clean --force"):
+            self.assertIn(check, run)
+        for check in ("herdr", "tetherd", "fj version", "kubectl", "bun ", "uv ", "java", "go version"):
+            self.assertNotIn(check, run)
+
+    def test_tetherd_builds_the_bundle_and_skips_tethers_own_tests(self):
+        ins = stage("tetherd")
+        self.assertEqual(ins[0][1].split()[0], "tether-src")
+        runs = " ".join(a for i, a in ins if i == "RUN")
+        self.assertIn("make web-embed", runs)
+        self.assertIn("make -o web build", runs)
+        self.assertLess(runs.index("make web-embed"), runs.index("make -o web build"))
+        for target, path in (("/root/.npm", "npm"), ("/root/.cache/go-build", "go"),
+                             ("/root/go/pkg/mod", "go")):
+            self.assertIn(f"--mount=type=cache,target={target}", runs, path)
+
+    def test_no_stage_runs_tests_or_a_bare_make_build(self):
+        for word, args in instructions():
+            if word == "RUN":
+                self.assertNotRegex(args, r"npm test|npm run typecheck", args)
+                for m in re.finditer(r"make\b([^&;|]*)", args):
+                    if re.search(r"\bbuild\b", m.group(1)):
+                        self.assertIn("-o web", m.group(1), args)
+
+    def test_tether_and_herd_are_cloned_in_different_stages_with_the_secret_mount(self):
+        tether, herd = stage("tether-src"), stage("herd-src")
+        for ins, repo, other in ((tether, "tether.git", "herd.git"), (herd, "herd.git", "tether.git")):
+            runs = [a for i, a in ins if i == "RUN"]
+            self.assertEqual(len(runs), 1)
+            self.assertIn(f"--mount=type=secret,id={SECRET_ID}", runs[0])
+            self.assertIn(repo, runs[0])
+            self.assertNotIn(other, runs[0])
+            self.assertTrue(any(i == "ARG" and a.startswith("SOURCE_BASE=") for i, a in ins))
+        self.assertIn("TETHER_REF", " ".join(a for i, a in tether))
+        self.assertNotIn("HERD_REF", " ".join(a for i, a in tether))
+        self.assertIn("HERD_REF", " ".join(a for i, a in herd))
+        self.assertNotIn("TETHER_REF", " ".join(a for i, a in herd))
+        self.assertEqual(stage("herd")[0][1].split()[0], "herd-src")
+
+    def test_node_is_pinned_once_in_the_node_stage(self):
+        text = DOCKERFILE.read_text()
+        for name in ("NODE_VERSION", "NODE_SHA256"):
+            self.assertEqual(len(re.findall(rf"^ARG {name}=", text, re.M)), 1, name)
+        node = stage("node")
+        args = " ".join(a for i, a in node if i == "ARG")
+        self.assertIn("NODE_VERSION=", args)
+        self.assertIn("NODE_SHA256=", args)
+        self.assertIn('echo "${NODE_SHA256}  node.txz" | sha256sum -c -',
+                      " ".join(a for i, a in node if i == "RUN"))
+        for name in ("toolchains", "sources", "tetherd", "herd"):
+            self.assertNotIn("NODE_", " ".join(a for i, a in stage(name)).replace("/opt/node", ""))
+        copies = [a for i, a in stage("toolchains") if i == "COPY"]
+        self.assertIn("--from=node /opt/node /opt/node", copies)
 
 
 if __name__ == "__main__":

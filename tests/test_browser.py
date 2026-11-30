@@ -34,7 +34,7 @@ class Image(unittest.TestCase):
         self.assertIn("NODE_PATH=/usr/local/lib/node_modules", DOCKERFILE)
         self.assertIn("ln -s /opt/agentbox/browser /usr/local/lib/node_modules/agentbox-browser", DOCKERFILE)
         self.assertIn("ln -s /opt/agentbox/browser/cli.cjs /usr/local/bin/agentbox-browser", DOCKERFILE)
-        self.assertIn("&& chromium --version", DOCKERFILE)
+        self.assertIn("RUN chromium --version", DOCKERFILE)
 
     def test_package_main_exists(self):
         pkg = json.loads((BROWSER / "package.json").read_text())

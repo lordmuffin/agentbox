@@ -16,12 +16,21 @@ name: Build agentbox image
 # just retags that image as its own sha-<7>. So a deploy/-only merge reaches lab in a
 # minute, with the same digest as before.
 #
+# Build cache: a build imports and exports a registry cache at agentbox:buildcache (homelab-gitops
+# docs/buildkit.md), so a restarted buildkitd (its local cache is an emptyDir) does not mean a
+# fully cold build. The build works with no cache: a missing one only warns, and ignore-error
+# keeps a failed export from failing the build. buildcache is a cache image, not a release:
+# deploy/channel.py refuses it, and nothing deploys it or checks it as a tag.
+#
+# This is the one run of the unit tests for a push to main (test.yml and tenant.yml run on
+# pull requests only). They stay the first step, before any build or retag.
+#
 # Forgejo only. The image clones the private lordmuffin/tether and lordmuffin/herd
 # from git.apj.dev, which resolves even in public DNS to a LAN address
 # (192.168.10.20). The read token for those two repos is the SOURCE_READ_TOKEN
 # Actions secret and reaches the Dockerfile only as a BuildKit secret, never as a
-# build arg. GitHub builds its own copy to ghcr.io from the mirror
-# (.github/workflows/build.yml); the two push to different registries.
+# build arg. Nothing builds on GitHub or pushes to ghcr.io; a hand-run break-glass build from
+# GitHub is described in the Dockerfile's §sources comment.
 #
 # Rollback of lab: dispatch this workflow on an older main commit (Run workflow, then pick
 # the ref). Never push deploy/lab by hand.
@@ -45,6 +54,7 @@ jobs:
   build-and-push-buildkit:
     name: Build and push image (buildkitd)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       IMAGE: git.apj.dev/lordmuffin/agentbox
     outputs:
@@ -156,6 +166,15 @@ jobs:
             [ "$i" = 5 ] && exit 1
             sleep 3
           done
+          # Registry cache. mode=min exports only the final image's layers, which the image
+          # already ships. mode=max would also export every intermediate stage: the clones of
+          # the private tether and herd sources and the toolchain downloads. Other signed-in
+          # Forgejo users may be able to pull the package, so max could leak private source.
+          # The price of min is that a restarted buildkitd rebuilds those stages. Switch to
+          # max only once the package is confirmed private to its owner. image-manifest and
+          # oci-mediatypes store the cache as an ordinary OCI image, which Forgejo's registry
+          # accepts. The login is the $DOCKER_CONFIG written above; no extra secret.
+          # ignore-error keeps a failed export from failing the build.
           buildctl --addr tcp://buildkitd.buildkit.svc.cluster.local:1234 \
             --tlscacert "$tls/ca.crt" --tlscert "$tls/tls.crt" --tlskey "$tls/tls.key" \
             --tlsservername buildkitd.buildkit.svc.cluster.local \
@@ -165,6 +184,8 @@ jobs:
             --opt platform=linux/amd64 \
             --opt label:org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }} \
             --opt label:org.opencontainers.image.revision=${{ github.sha }} \
+            --import-cache "type=registry,ref=$IMAGE:buildcache" \
+            --export-cache "type=registry,ref=$IMAGE:buildcache,mode=min,image-manifest=true,oci-mediatypes=true,ignore-error=true" \
             --output "type=image,\"name=$IMAGE:${{ steps.version.outputs.tag }},$IMAGE:${{ steps.version.outputs.key }}\",push=true" \
             --metadata-file "$RUNNER_TEMP/metadata.json"
           digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/metadata.json")
@@ -191,7 +212,11 @@ jobs:
   move-lab:
     name: Move deploy/lab
     needs: build-and-push-buildkit
-    runs-on: ubuntu-latest
+    # Light lane (0.5 CPU, 512 MB, node:22-bookworm): this job checks out, edits one
+    # kustomization with python3 and force-pushes a branch. It builds nothing and needs no
+    # docker, so it may run there. LIGHT_RUNNER is unset until the lane exists.
+    runs-on: ${{ vars.LIGHT_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
