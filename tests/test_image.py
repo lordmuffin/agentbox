@@ -853,12 +853,13 @@ class BuildWorkflow(unittest.TestCase):
         for name in re.findall(r"secrets\.([A-Za-z0-9_]+)", self.text):
             self.assertNotRegex(name, r"^(FORGEJO|GITEA|GITHUB)_", name)
 
-    def test_every_job_on_a_k3s2_runner_pod(self):
+    def test_buildkit_job_on_a_k3s2_runner_pod_and_move_lab_on_the_light_lane(self):
         # buildkitd's NetworkPolicy admits only the forgejo-runner namespace, and
         # runner-01 also offers self-hosted.
         self.assertEqual(set(self.wf["jobs"]), {"build-and-push-buildkit", "move-lab"})
-        for job in self.wf["jobs"].values():
-            self.assertIn(job["runs-on"], ("docker", "ubuntu-latest"))
+        self.assertIn(self.wf["jobs"]["build-and-push-buildkit"]["runs-on"], ("docker", "ubuntu-latest"))
+        # move-lab only edits a file and pushes a branch, so it takes the light lane.
+        self.assertEqual(self.wf["jobs"]["move-lab"]["runs-on"], LIGHT_RUNS_ON)
 
     def test_unit_tests_run_before_the_build(self):
         names = [s.get("name", "") for s in self.build_job()["steps"]]
@@ -960,8 +961,9 @@ class ReleaseWorkflow(unittest.TestCase):
         for name in re.findall(r"secrets\.([A-Za-z0-9_]+)", self.text):
             self.assertNotRegex(name, r"^(FORGEJO|GITEA|GITHUB)_", name)
 
-    def test_on_a_k3s2_runner_pod(self):
-        self.assertIn(self.job["runs-on"], ("docker", "ubuntu-latest"))
+    def test_on_the_light_lane(self):
+        # Polls and retags with curl and git; builds nothing.
+        self.assertEqual(self.job["runs-on"], LIGHT_RUNS_ON)
 
 
 class TenantWorkflow(unittest.TestCase):
@@ -1094,8 +1096,37 @@ def fires_on(wf, event, branch=None):
     return branch is None or branches is None or branch in branches
 
 
+LIGHT_RUNS_ON = "${{ vars.LIGHT_RUNNER || 'ubuntu-latest' }}"
+
+
 class WorkflowEfficiency(unittest.TestCase):
     """The unit tests run once per event, and no job can hang a runner."""
+
+    def test_no_workflow_uses_a_bare_light_label(self):
+        # `light` alone has no fallback: with the lane absent the job would wait forever.
+        for path in FORGEJO_WORKFLOWS:
+            for name, job in yaml.safe_load(path.read_text())["jobs"].items():
+                self.assertNotEqual(str(job["runs-on"]).strip(), "light", f"{path.name}:{name}")
+            self.assertNotRegex(path.read_text(), r"runs-on:\s*light\s*$", path.name)
+
+    def test_light_lane_jobs_are_light(self):
+        heavy = ("buildctl", "docker", "unittest", "pip install", "npm", "go")
+        seen = []
+        for path in FORGEJO_WORKFLOWS:
+            for name, job in yaml.safe_load(path.read_text())["jobs"].items():
+                if "LIGHT_RUNNER" not in str(job["runs-on"]):
+                    continue
+                seen.append(f"{path.name}:{name}")
+                self.assertEqual(job["runs-on"], LIGHT_RUNS_ON)
+                self.assertIsInstance(job.get("timeout-minutes"), int, f"{path.name}:{name}")
+                for step in job.get("steps", []):
+                    for word in heavy:
+                        self.assertNotRegex(
+                            step.get("run", ""),
+                            rf"(?<![\w/.-]){re.escape(word)}(?![\w-])",
+                            f"{path.name}:{name} runs {word}",
+                        )
+        self.assertEqual(sorted(seen), ["build.yml:move-lab", "release.yml:promote"])
 
     def test_every_job_has_a_timeout(self):
         self.assertTrue(FORGEJO_WORKFLOWS)

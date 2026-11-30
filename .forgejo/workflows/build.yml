@@ -212,7 +212,10 @@ jobs:
   move-lab:
     name: Move deploy/lab
     needs: build-and-push-buildkit
-    runs-on: ubuntu-latest
+    # Light lane (0.5 CPU, 512 MB, node:22-bookworm): this job checks out, edits one
+    # kustomization with python3 and force-pushes a branch. It builds nothing and needs no
+    # docker, so it may run there. LIGHT_RUNNER is unset until the lane exists.
+    runs-on: ${{ vars.LIGHT_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: write

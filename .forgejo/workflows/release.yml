@@ -35,7 +35,11 @@ concurrency:
 jobs:
   promote:
     name: Promote lab's image to live
-    runs-on: ubuntu-latest
+    # Light lane (0.5 CPU, 512 MB, node:22-bookworm): this job polls git every 30 s for up to
+    # 30 minutes, then retags with curl and force-pushes deploy/live. It builds nothing and
+    # holds no docker, so it may run there instead of holding a full runner pod while it waits.
+    # LIGHT_RUNNER is unset until the lane exists.
+    runs-on: ${{ vars.LIGHT_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 40
     permissions:
       contents: write
