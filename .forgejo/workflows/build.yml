@@ -45,6 +45,8 @@ jobs:
   build-and-push-buildkit:
     name: Build and push image (buildkitd)
     runs-on: ubuntu-latest
+    # A hung build once held a runner for over a day (task #263). Real builds take 3 to 11 min.
+    timeout-minutes: 45
     env:
       IMAGE: git.apj.dev/lordmuffin/agentbox
     outputs:
@@ -192,6 +194,7 @@ jobs:
     name: Move deploy/lab
     needs: build-and-push-buildkit
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:

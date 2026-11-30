@@ -1,17 +1,26 @@
 name: Test
 
-# Unit and static tests on every push and pull request. No secrets.
+# Unit and static tests on every pull request (and by hand). No secrets.
+# A push to main is tested by the "Unit and static tests" step in build.yml, which has to pass
+# before the image is built, so this workflow does not run on push: that would test the same
+# commit twice. A push to a branch with no PR open is not tested until the PR is opened.
 on:
-  push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+# A newer push to the same PR cancels the run still going for the older one.
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
     name: Unit and static tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
