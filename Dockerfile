@@ -110,12 +110,12 @@ ENV PATH=/usr/local/go/bin:/opt/node/bin:$PATH \
 # One stage per repo, so a new TETHER_REF or HERD_REF redoes only that clone and what builds
 # from it. The token is mounted for each RUN only, so it never lands in a layer, and it goes
 # in a -c header, so it is never in a URL or .git/config.
-# SOURCE_BASE picks the host: git.apj.dev (Forgejo build, a LAN address) or
-# github.com/lordmuffin (GitHub build, .github/workflows/build.yml). The secret id stays
-# forgejo_read_token for both; on GitHub it holds a GitHub token with read access to
-# lordmuffin/tether, lordmuffin/herd and lordmuffin/homelab-gitops, sent as git's basic auth.
-# A repo cloned here must exist as a GitHub mirror and be in that token's Contents: read list,
-# or the GitHub build fails with "repository not found".
+# SOURCE_BASE is the host: git.apj.dev by default (the Forgejo build, a LAN address). The GitHub
+# form is a hand-run break-glass build, no workflow runs it: pass
+# SOURCE_BASE=https://github.com/lordmuffin and put in the forgejo_read_token secret a GitHub
+# token with Contents: read on lordmuffin/tether, lordmuffin/herd and lordmuffin/homelab-gitops,
+# sent as git's basic auth. A repo cloned here must exist on GitHub and be in that token's list,
+# or the build fails with "repository not found".
 FROM toolchains AS sources
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git make \
@@ -169,8 +169,8 @@ RUN make install PREFIX=/usr/local DESTDIR=/out
 # The pod has no PyPI egress, so `make test` needs its pinned tools and a wheelhouse
 # baked in here, where the build has network. scripts/tdd/prebake.sh in a checkout of
 # homelab-gitops pinned to a main commit does it; `agentbox-build` needs Read on that repo,
-# and the GitHub build needs the repo's GitHub mirror plus Contents: read on it (§sources).
-# HOMELAB_GITOPS_REF must be a commit on main: the mirror pushes branches, not loose commits.
+# and the hand-run GitHub build needs the repo on GitHub plus Contents: read on it (§sources).
+# HOMELAB_GITOPS_REF must be a commit on main: a GitHub copy carries branches, not loose commits.
 # Same base digest as the final image, so the wheels match its python3. Bump
 # HOMELAB_GITOPS_REF and VERSION together when tools.versions or requirements-dev.txt change.
 FROM toolchains AS testenv

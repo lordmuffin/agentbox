@@ -5,12 +5,11 @@ Ported from homelab-gitops tests/tdd/test_agentbox.py when the image moved here.
 - Every FROM is pinned by digest, so a rebuild of the same VERSION gets the same base.
 - tether and herd are private Forgejo repos. The read token for them reaches the
   build only through a BuildKit secret mount (`RUN --mount=type=secret`). An ARG,
-  ENV or COPY would put it in the image's history or a layer, and GHCR images are
+  ENV or COPY would put it in the image's history or a layer, and the image is
   pulled by every node.
 - It runs as `agent`, uid/gid 1000, because the PVC mounted at /home/agent is
   owned by that uid (fsGroup 1000).
-- The GitHub workflow publishes ghcr.io/lordmuffin/agentbox:v<VERSION> and refuses to
-  overwrite a tag. The Forgejo build publishes git.apj.dev/lordmuffin/agentbox:sha-<7> for
+- No GHCR build: the Forgejo build publishes git.apj.dev/lordmuffin/agentbox:sha-<7> for
   every main commit and moves deploy/lab; release.yml retags the image lab ran as
   v<VERSION> (never overwriting one) and moves deploy/live (deploy/README.md).
 """
@@ -34,8 +33,6 @@ WORKFLOW = ROOT / ".forgejo/workflows/build.yml"
 TESTS = ROOT / ".forgejo/workflows/test.yml"
 RELEASE = ROOT / ".forgejo/workflows/release.yml"
 TENANT = ROOT / ".forgejo/workflows/tenant.yml"
-GH_WORKFLOW = ROOT / ".github/workflows/build.yml"
-IMAGE = "ghcr.io/lordmuffin/agentbox"  # the GitHub build
 FORGEJO_IMAGE = "git.apj.dev/lordmuffin/agentbox"
 SECRET_ID = "forgejo_read_token"
 TOKENISH = re.compile(r"TOKEN|SECRET|PASSWORD|CREDENTIAL|_KEY\b", re.I)
@@ -1009,44 +1006,10 @@ class TenantWorkflow(unittest.TestCase):
         self.assertIn("unittest discover -s tests/deploy", step["run"])
 
 
-class GitHubBuildWorkflow(unittest.TestCase):
-    def setUp(self):
-        self.text = GH_WORKFLOW.read_text()
-        self.wf = yaml.safe_load(self.text)
-        self.on = triggers(self.wf)
-        (self.job,) = self.wf["jobs"].values()
-
-    def test_builds_on_push_to_main_and_dispatch(self):
-        self.assertIn("workflow_dispatch", self.on)
-        self.assertEqual(self.on["push"]["branches"], ["main"])
-        for p in ("tests/**", "**.md", ".forgejo/**"):
-            self.assertIn(p, self.on["push"]["paths-ignore"])
-        self.assertNotIn("pull_request", self.on)
-
-    def test_runs_only_on_github(self):
-        self.assertEqual(self.job["if"], "github.server_url == 'https://github.com'")
-
-    def test_publishes_the_image_at_v_version_for_amd64_only(self):
-        self.assertIn(f"IMAGE: {IMAGE}", self.text)
-        self.assertIn("tr -d '[:space:]' < VERSION", self.text)
-        self.assertIn("platforms: linux/amd64", self.text)
-
-    def test_refuses_to_overwrite_a_tag(self):
-        self.assertIn("lordmuffin/agentbox/manifests/", self.text)
-        self.assertIn("already exists", self.text)
-
-    def test_clones_sources_from_github(self):
-        self.assertIn("SOURCE_BASE=https://github.com/lordmuffin", self.text)
-
-    def test_read_token_is_a_buildkit_secret_never_a_build_arg(self):
-        self.assertIn(f"{SECRET_ID}=${{{{ secrets.SOURCE_READ_TOKEN }}}}", self.text)
-        args = self.text.split("build-args:", 1)[1].split("secrets:", 1)[0]
-        self.assertNotRegex(args, TOKENISH)
-
-    def test_unit_tests_run_before_the_build(self):
-        names = [s.get("name", "") for s in self.job["steps"]]
-        self.assertLess(names.index("Unit and static tests"), names.index("Build and push"))
-        self.assertLess(names.index("Refuse to overwrite an existing tag"), names.index("Build and push"))
+class NoGitHubBuild(unittest.TestCase):
+    def test_github_holds_no_workflow_file(self):
+        wf = ROOT / ".github/workflows"
+        self.assertEqual(sorted(wf.iterdir()) if wf.exists() else [], [])
 
 
 class SourceClone(unittest.TestCase):

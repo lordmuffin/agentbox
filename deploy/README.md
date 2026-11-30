@@ -30,17 +30,21 @@ prunes nothing.
 
 The jarvis-voice pattern (homelab-gitops `docs/release-channels.md`), on Forgejo Actions:
 
-1. **Every push to `main`** (`.forgejo/workflows/build.yml`) makes the commit's image,
+1. **Every push to `main`** (`.forgejo/workflows/build.yml`, the one run of the unit tests for
+   `main`) makes the commit's image,
    `git.apj.dev/lordmuffin/agentbox:sha-<7>`, then force-moves `deploy/lab` to that commit
    plus one generated commit that pins `k8s/components/image-lab` to it. When nothing the
    image is made of changed (only `deploy/`, tests, docs, workflows or `VERSION`), the
-   earlier build is retagged instead of rebuilt (`channel.py key`), so the digest stays.
+   earlier build is retagged instead of rebuilt (`channel.py key`), so the digest stays. A real
+   build imports and exports the registry cache `agentbox:buildcache`, which is not a release tag.
+   The `move-lab` job runs on the light lane (`runs-on: ${{ vars.LIGHT_RUNNER || 'ubuntu-latest' }}`).
 2. **A release** is a `VERSION` bump merged to `main`, then a tag on that merge commit:
    `git tag v$(cat VERSION) <commit> && git push origin v$(cat VERSION)`.
    `.forgejo/workflows/release.yml` waits until `deploy/lab` has the commit, gives its
    `sha-<7>` image the tag `v<VERSION>` (a retag, never a rebuild, and never over an
    existing tag with another digest), and force-moves `deploy/live` to the commit plus a
-   pin of `k8s/components/image-live`.
+   pin of `k8s/components/image-live`. Its poll is light work, so the job also runs on the
+   light lane.
 3. Each cluster's stub GitRepository (interval 1m) picks the move up.
 
 **Rollback** is a workflow dispatch, never a hand push: `release.yml` with an older tag
@@ -57,7 +61,11 @@ lints. The deploy branches are the only place CI writes a pin.
   platform files; they skip otherwise.
 - `.forgejo/workflows/tenant.yml`: homelab-gitops' `scripts/flux_tenant_lint` for k3s2
   and prod, then `tests/deploy/` against homelab-gitops pinned at `HOMELAB_GITOPS_SHA`.
-  Bump that SHA on purpose.
+  Bump that SHA on purpose. It runs on pull requests (and by hand), not on a push to `main`:
+  `deploy/` reaches `main` through a pull request that already passed it.
+- `.forgejo/workflows/test.yml`: the unit tests on pull requests; `main` gets them from
+  `build.yml`. Every job has a timeout. The workflows and the light lane are described in
+  the top-level [README](../README.md#ci).
 
 By hand, from a homelab-gitops checkout:
 
