@@ -1279,9 +1279,15 @@ class JarvisVoiceTools(unittest.TestCase):
         self.assertNotIn("--mount=type=secret", runs)
         self.assertIn('checkout --quiet "${JARVIS_VOICE_REF}"', runs)
         self.assertIn('uv python install --no-bin "$(cat server/.python-version)"', runs)
+        # linux/ bakes every extra: offline `uv run` re-validates the lock across all of them,
+        # so piper-tts (the `speech` extra) must be cached. The offline sync stays extras-free,
+        # as the pod's `make deps` runs it.
+        self.assertIn("(cd server && uv sync --frozen)", runs)
+        self.assertIn("(cd linux && uv sync --frozen --all-extras)", runs)
         for project in ("server", "linux"):
-            self.assertIn(f"(cd {project} && uv sync --frozen)", runs)
-            self.assertIn(f"(cd /tmp/jv-offline/{project} && UV_OFFLINE=1 uv sync --frozen", runs)
+            self.assertIn(f"(cd /tmp/jv-offline/{project} && UV_OFFLINE=1 uv sync --frozen &&", runs)
+        self.assertIn("UV_OFFLINE=1 uv run pytest --version", runs)
+        self.assertEqual(runs.count("--all-extras"), 1)
         # Baked pinned; then run unpinned and offline, as the pod's Makefile runs it.
         self.assertRegex(self.text, r"ARG ACTIONLINT_PY_VERSION=\d+(\.\d+){3}\n")
         online = runs.index('uvx --from "actionlint-py==${ACTIONLINT_PY_VERSION}" actionlint -version')
