@@ -1409,5 +1409,144 @@ class PostgresImage(unittest.TestCase):
         self.assertIn("python3-pytest", self.final_runs)
 
 
+class BuildCache(unittest.TestCase):
+    """Layer order and stage split: a tetherd or herd bump must not redo the npm install, and
+    tetherd must not run tether's own web tests (they run in tether's CI)."""
+
+    # Every version check that used to sit in the npm RUN, with the COPY (or None, for apt) that
+    # brings its binary into the final stage.
+    CHECKS = (
+        ("claude --version", None), ("gemini --version", None), ("copilot --version", None),
+        ("playwright-mcp --version", None), ("node --version", None),
+        ("chromium --version", None),
+        ("herdr --version", "--from=toolchains /out/bin/"),
+        ("herd -h", "--from=herd "),
+        ("tetherd version", "--from=tetherd "),
+        ("fj version", "--from=toolchains /out/bin/"),
+        ("kubectl version --client", "--from=toolchains /out/bin/"),
+        ("netbird version", "--from=toolchains /out/bin/"),
+        ("bun --version", "--from=toolchains /out/bin/"),
+        ("ffmpeg -version", None), ("magick -version", None), ("gh --version", None),
+        ("yt-dlp --version", None),
+        ("uv --version", "--from=toolchains /out/bin/"),
+        ("uvx --version", "--from=toolchains /out/bin/"),
+        ("actionlint -version", "--from=toolchains /out/bin/"),
+        ("uv --no-cache python find 3.12", "--from=jarvis-testenv /opt/uv/python"),
+        ("java -version", "--from=toolchains /opt/jdk-17"),
+        ("pg_dump --version", None), ("pg_restore --version", None),
+        ("psql --version", None), ("/usr/lib/postgresql/16/bin/postgres --version", None),
+        ("python3 -m pytest --version", None),
+        ("go version", "--from=toolchains /usr/local/go"),
+    )
+
+    def setUp(self):
+        self.final = final_stage()
+
+    def index(self, word, needle):
+        """Position in the final stage of the first `word` instruction containing `needle`."""
+        return next(n for n, (i, a) in enumerate(self.final) if i == word and needle in a)
+
+    def npm(self):
+        return self.index("RUN", "npm install -g")
+
+    def test_npm_install_follows_node_and_precedes_every_often_changing_copy(self):
+        npm = self.npm()
+        self.assertGreater(npm, self.index("COPY", "--from=node /opt/node /opt/node"))
+        for needle in ("--from=tetherd", "--from=herd", "--from=testenv", "--from=jarvis-testenv",
+                       "--from=toolchains /opt/jdk-17"):
+            for n, (i, a) in enumerate(self.final):
+                if i == "COPY" and needle in a:
+                    self.assertLess(npm, n, a)
+        # The pin is still there; and node comes from the node stage, not from toolchains.
+        copies = [a for i, a in self.final if i == "COPY"]
+        self.assertNotIn("--from=toolchains /opt/node /opt/node", copies)
+
+    def test_often_changing_copies_come_last_before_the_checks(self):
+        herd, tetherd = self.index("COPY", "--from=herd"), self.index("COPY", "--from=tetherd")
+        self.assertLess(herd, tetherd)
+        for n, (i, a) in enumerate(self.final):
+            if i == "COPY" and "--from=" in a and "--from=herd" not in a and "--from=tetherd" not in a:
+                self.assertLess(n, herd, a)
+
+    def test_no_file_copied_after_npm_is_a_name_the_npm_install_creates(self):
+        # npm's global bins are claude, gemini, copilot, playwright-mcp and playwright-core; the
+        # COPYs that follow it must not overwrite them. herd installs bin/herd and share/herd.
+        npm_bins = {"claude", "gemini", "copilot", "playwright-mcp", "playwright-core"}
+        text = DOCKERFILE.read_text()
+        fetched = set(re.findall(r"/out/bin/(\w[\w-]*)", text))
+        self.assertTrue(fetched)
+        self.assertFalse(fetched & npm_bins, fetched & npm_bins)
+        for i, a in self.final:
+            if i == "COPY":
+                self.assertNotIn(a.split()[-1].rsplit("/", 1)[-1], npm_bins, a)
+
+    def test_every_check_is_in_a_final_stage_run_after_the_copy_that_brings_its_binary(self):
+        runs = [(n, a) for n, (i, a) in enumerate(self.final) if i == "RUN"]
+        for check, source in self.CHECKS:
+            where = [n for n, a in runs if check in a]
+            self.assertTrue(where, f"no final-stage RUN checks {check!r}")
+            if source is not None:
+                copies = [n for n, (i, a) in enumerate(self.final) if i == "COPY" and source in a]
+                self.assertTrue(copies, source)
+                self.assertGreater(min(where), max(copies), check)
+
+    def test_the_npm_run_checks_only_what_it_installed(self):
+        run = self.final[self.npm()][1]
+        for check in ("claude --version", "gemini --version", "copilot --version",
+                      "playwright-mcp --version", "node --version", "npm cache clean --force"):
+            self.assertIn(check, run)
+        for check in ("herdr", "tetherd", "fj version", "kubectl", "bun ", "uv ", "java", "go version"):
+            self.assertNotIn(check, run)
+
+    def test_tetherd_builds_the_bundle_and_skips_tethers_own_tests(self):
+        ins = stage("tetherd")
+        self.assertEqual(ins[0][1].split()[0], "tether-src")
+        runs = " ".join(a for i, a in ins if i == "RUN")
+        self.assertIn("make web-embed", runs)
+        self.assertIn("make -o web build", runs)
+        self.assertLess(runs.index("make web-embed"), runs.index("make -o web build"))
+        for target, path in (("/root/.npm", "npm"), ("/root/.cache/go-build", "go"),
+                             ("/root/go/pkg/mod", "go")):
+            self.assertIn(f"--mount=type=cache,target={target}", runs, path)
+
+    def test_no_stage_runs_tests_or_a_bare_make_build(self):
+        for word, args in instructions():
+            if word == "RUN":
+                self.assertNotRegex(args, r"npm test|npm run typecheck", args)
+                for m in re.finditer(r"make\b([^&;|]*)", args):
+                    if re.search(r"\bbuild\b", m.group(1)):
+                        self.assertIn("-o web", m.group(1), args)
+
+    def test_tether_and_herd_are_cloned_in_different_stages_with_the_secret_mount(self):
+        tether, herd = stage("tether-src"), stage("herd-src")
+        for ins, repo, other in ((tether, "tether.git", "herd.git"), (herd, "herd.git", "tether.git")):
+            runs = [a for i, a in ins if i == "RUN"]
+            self.assertEqual(len(runs), 1)
+            self.assertIn(f"--mount=type=secret,id={SECRET_ID}", runs[0])
+            self.assertIn(repo, runs[0])
+            self.assertNotIn(other, runs[0])
+            self.assertTrue(any(i == "ARG" and a.startswith("SOURCE_BASE=") for i, a in ins))
+        self.assertIn("TETHER_REF", " ".join(a for i, a in tether))
+        self.assertNotIn("HERD_REF", " ".join(a for i, a in tether))
+        self.assertIn("HERD_REF", " ".join(a for i, a in herd))
+        self.assertNotIn("TETHER_REF", " ".join(a for i, a in herd))
+        self.assertEqual(stage("herd")[0][1].split()[0], "herd-src")
+
+    def test_node_is_pinned_once_in_the_node_stage(self):
+        text = DOCKERFILE.read_text()
+        for name in ("NODE_VERSION", "NODE_SHA256"):
+            self.assertEqual(len(re.findall(rf"^ARG {name}=", text, re.M)), 1, name)
+        node = stage("node")
+        args = " ".join(a for i, a in node if i == "ARG")
+        self.assertIn("NODE_VERSION=", args)
+        self.assertIn("NODE_SHA256=", args)
+        self.assertIn('echo "${NODE_SHA256}  node.txz" | sha256sum -c -',
+                      " ".join(a for i, a in node if i == "RUN"))
+        for name in ("toolchains", "sources", "tetherd", "herd"):
+            self.assertNotIn("NODE_", " ".join(a for i, a in stage(name)).replace("/opt/node", ""))
+        copies = [a for i, a in stage("toolchains") if i == "COPY"]
+        self.assertIn("--from=node /opt/node /opt/node", copies)
+
+
 if __name__ == "__main__":
     unittest.main()

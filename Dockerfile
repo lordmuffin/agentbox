@@ -5,21 +5,32 @@
 #   buildctl build --frontend dockerfile.v0 --local context=. --local dockerfile=. \
 #     --secret id=forgejo_read_token,src=<file> ...
 #
-# Pins (homelab-gitops docs/agentbox.md §Decisions). Bump one here and VERSION
-# together; the workflow refuses to overwrite a tag. Then bump the StatefulSet's
-# image tag in homelab-gitops, once the new tag exists on GHCR.
+# Pins (homelab-gitops docs/agentbox.md §Decisions). How to bump one, and what else moves
+# with it (VERSION, the StatefulSet's image tag in homelab-gitops): README §Bumping.
 #
 # /home/agent is the PVC, so nothing the image provides lives there: tools go in
 # /usr/local and /opt, and first-run setup of $HOME is the entrypoint's job.
 # apt packages come from trixie (and PGDG, for PostgreSQL 16 only) as of the build; the
 # base digest pins the rest. Every Debian FROM is the same digest (debian base-image in §Decisions).
 
-# --- toolchains: Go and Node (also shipped in the final image), plus single binaries.
+# --- node: Node, shipped in the final image. Its own stage so the final image's npm install
+# (which needs only node) doesn't rerun when any of the other downloads changes.
+FROM debian:trixie-20261104-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS node
+ARG NODE_VERSION=26.13.0
+ARG NODE_SHA256=d28a96af6c38596f6d9d97c0ee531c13d238d757742387d1928de822d959e997
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl xz-utils \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /dl
+RUN curl -fsSLo node.txz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" \
+ && echo "${NODE_SHA256}  node.txz" | sha256sum -c - \
+ && mkdir /opt/node && tar -xJf node.txz -C /opt/node --strip-components=1 \
+ && rm -rf /dl/*
+
+# --- toolchains: Go (also shipped in the final image), plus single binaries.
 FROM debian:trixie-20261104-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS toolchains
 ARG GO_VERSION=1.27.3
 ARG GO_SHA256=65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40
-ARG NODE_VERSION=26.13.0
-ARG NODE_SHA256=d28a96af6c38596f6d9d97c0ee531c13d238d757742387d1928de822d959e997
 ARG HERDR_VERSION=0.9.5
 ARG HERDR_SHA256=14d9e8bc8b4a9e0118d77c32266f76d461f09b40342eb23752960bd89f59929d
 ARG FJ_VERSION=0.7.0
@@ -58,9 +69,6 @@ WORKDIR /dl
 RUN curl -fsSLo go.tgz "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
  && echo "${GO_SHA256}  go.tgz" | sha256sum -c - \
  && tar -xzf go.tgz -C /usr/local \
- && curl -fsSLo node.txz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" \
- && echo "${NODE_SHA256}  node.txz" | sha256sum -c - \
- && mkdir /opt/node && tar -xJf node.txz -C /opt/node --strip-components=1 \
  && mkdir -p /out/bin \
  && curl -fsSLo /out/bin/herdr "https://github.com/herdrdev/herdr/releases/download/v${HERDR_VERSION}/herdr-linux-x86_64" \
  && echo "${HERDR_SHA256}  /out/bin/herdr" | sha256sum -c - \
@@ -93,12 +101,14 @@ RUN jdk_tag="jdk-$(printf %s "$JDK_VERSION" | sed 's/+/%2B/')" \
  && rm -f /opt/jdk-17/lib/src.zip \
  && /opt/jdk-17/bin/java -version \
  && rm -rf /dl/*
+COPY --from=node /opt/node /opt/node
 ENV PATH=/usr/local/go/bin:/opt/node/bin:$PATH \
     GOTOOLCHAIN=local \
     GOPROXY=https://proxy.golang.org
 
 # --- sources: the private repos, cloned with the read token from a BuildKit secret.
-# The token is mounted for this RUN only, so it never lands in a layer, and it goes
+# One stage per repo, so a new TETHER_REF or HERD_REF redoes only that clone and what builds
+# from it. The token is mounted for each RUN only, so it never lands in a layer, and it goes
 # in a -c header, so it is never in a URL or .git/config.
 # SOURCE_BASE picks the host: git.apj.dev (Forgejo build, a LAN address) or
 # github.com/lordmuffin (GitHub build, .github/workflows/build.yml). The secret id stays
@@ -107,13 +117,14 @@ ENV PATH=/usr/local/go/bin:/opt/node/bin:$PATH \
 # A repo cloned here must exist as a GitHub mirror and be in that token's Contents: read list,
 # or the GitHub build fails with "repository not found".
 FROM toolchains AS sources
-ARG TETHER_REF=c5fa650393
-ARG HERD_REF=153051cb802de27a1fe0f18597e98fbe1c5a6b8e
-ARG SOURCE_BASE=https://git.apj.dev/lordmuffin
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git make \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
+
+FROM sources AS tether-src
+ARG TETHER_REF=c5fa650393
+ARG SOURCE_BASE=https://git.apj.dev/lordmuffin
 RUN --mount=type=secret,id=forgejo_read_token,required=true \
     tok="$(cat /run/secrets/forgejo_read_token)" \
  && case "$SOURCE_BASE" in \
@@ -121,19 +132,36 @@ RUN --mount=type=secret,id=forgejo_read_token,required=true \
       *) auth="Authorization: token $tok" ;; \
     esac \
  && git -c http.extraHeader="$auth" clone --quiet "$SOURCE_BASE/tether.git" tether \
+ && git -C tether -c advice.detachedHead=false checkout --quiet "${TETHER_REF}"
+
+FROM sources AS herd-src
+ARG HERD_REF=153051cb802de27a1fe0f18597e98fbe1c5a6b8e
+ARG SOURCE_BASE=https://git.apj.dev/lordmuffin
+RUN --mount=type=secret,id=forgejo_read_token,required=true \
+    tok="$(cat /run/secrets/forgejo_read_token)" \
+ && case "$SOURCE_BASE" in \
+      https://github.com/*) auth="Authorization: basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)" ;; \
+      *) auth="Authorization: token $tok" ;; \
+    esac \
  && git -c http.extraHeader="$auth" clone --quiet "$SOURCE_BASE/herd.git" herd \
- && git -C tether -c advice.detachedHead=false checkout --quiet "${TETHER_REF}" \
  && git -C herd -c advice.detachedHead=false checkout --quiet "${HERD_REF}"
 
-# --- tetherd: the PWA (npm ci, typecheck, test, build) embedded in a static Go binary.
-FROM sources AS tetherd
+# --- tetherd: the PWA bundle embedded in a static Go binary. tether's own tests (npm test,
+# typecheck, go test) run in tether's CI, not here: `make web-embed` builds just the bundle,
+# and `-o web` keeps `build` from running its `web` prerequisite (npm ci, typecheck, tests).
+# The cache mounts speed up a warm buildkitd and never land in a layer.
+FROM tether-src AS tetherd
 WORKDIR /src/tether
 # ARGs don't carry into a child stage, so the version is read from the checkout.
-RUN CGO_ENABLED=0 make build VERSION="$(git rev-parse HEAD)" \
+RUN --mount=type=cache,target=/root/.npm \
+    --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,target=/root/go/pkg/mod \
+    make web-embed \
+ && CGO_ENABLED=0 make -o web build VERSION="$(git rev-parse HEAD)" \
  && install -Dm755 bin/tetherd /out/bin/tetherd
 
 # --- herd: bin/herd plus its personas under /usr/local/share/herd.
-FROM sources AS herd
+FROM herd-src AS herd
 WORKDIR /src/herd
 RUN make install PREFIX=/usr/local DESTDIR=/out
 
@@ -273,20 +301,11 @@ RUN apt-get update \
  && test ! -e /etc/postgresql/16/main \
  && rm -f /etc/ssl/private/ssl-cert-snakeoil.key /etc/ssl/certs/ssl-cert-snakeoil.pem \
  && rm -rf /var/lib/apt/lists/*
-COPY --from=toolchains /usr/local/go /usr/local/go
-COPY --from=toolchains /opt/node /opt/node
-COPY --from=toolchains /out/bin/ /usr/local/bin/
-COPY --from=tetherd /out/bin/tetherd /usr/local/bin/tetherd
-COPY --from=herd /out/usr/local/ /usr/local/
-# Root-owned and read-only; `make deps` / `make tools` install from it offline.
-COPY --from=testenv /opt/homelab-test-env /opt/homelab-test-env
-COPY --from=toolchains /opt/jdk-17 /opt/jdk-17
-# jarvis-voice's baked uv state (README §jarvis-voice tests). uv's Python stays root-owned; its
-# cache must be writable, because uv takes a lock in it and adds entries even when every wheel
-# is already there, so it belongs to `agent` and its writes land in the container's own layer
-# (the agent container's root filesystem is writable; they are gone at the next restart).
-COPY --from=jarvis-testenv /opt/uv/python /opt/uv/python
-COPY --from=jarvis-testenv --chown=1000:1000 /opt/uv/cache /opt/uv/cache
+# Layer order is by how often an input changes: the npm install needs only node, so it comes
+# first and a bump of anything copied after it (tetherd and herd change most) leaves it cached.
+# Nothing copied after it may put a file in /usr/local/bin that the npm install also puts there
+# (claude, gemini, copilot, playwright-mcp, playwright-core), or it would silently win.
+COPY --from=node /opt/node /opt/node
 # UV_OFFLINE: PyPI is unreachable from the pod, and online uv revalidates cached index pages
 # and fails when it can't, instead of using them, so every uv command works from the cache
 # alone. UV_LINK_MODE=copy: the cache and the checkouts are on different filesystems.
@@ -313,8 +332,25 @@ RUN npm install -g --prefix /usr/local "@anthropic-ai/claude-code@${CLAUDE_CODE_
  && claude --version \
  && gemini --version \
  && copilot --version \
- && chromium --version \
  && playwright-mcp --version \
+ && node --version
+# Rarely changing copies: Go, the single binaries, the JDK and the test environments.
+COPY --from=toolchains /usr/local/go /usr/local/go
+COPY --from=toolchains /out/bin/ /usr/local/bin/
+COPY --from=toolchains /opt/jdk-17 /opt/jdk-17
+# Root-owned and read-only; `make deps` / `make tools` install from it offline.
+COPY --from=testenv /opt/homelab-test-env /opt/homelab-test-env
+# jarvis-voice's baked uv state (README §jarvis-voice tests). uv's Python stays root-owned; its
+# cache must be writable, because uv takes a lock in it and adds entries even when every wheel
+# is already there, so it belongs to `agent` and its writes land in the container's own layer
+# (the agent container's root filesystem is writable; they are gone at the next restart).
+COPY --from=jarvis-testenv /opt/uv/python /opt/uv/python
+COPY --from=jarvis-testenv --chown=1000:1000 /opt/uv/cache /opt/uv/cache
+# Often changing copies, last.
+COPY --from=herd /out/usr/local/ /usr/local/
+COPY --from=tetherd /out/bin/tetherd /usr/local/bin/tetherd
+# Every check that needs a copied binary, in one RUN after the last copy.
+RUN chromium --version \
  && herdr --version \
  && herd -h >/dev/null \
  && tetherd version \
@@ -329,7 +365,7 @@ RUN npm install -g --prefix /usr/local "@anthropic-ai/claude-code@${CLAUDE_CODE_
  && pg_dump --version | grep -q '(PostgreSQL) 16\.' && pg_restore --version | grep -q '(PostgreSQL) 16\.' \
  && psql --version && /usr/lib/postgresql/16/bin/postgres --version \
  && python3 -m pytest --version \
- && go version && node --version
+ && go version
 
 # `require('agentbox-browser')` and the `agentbox-browser` command; see README §Browser testing.
 COPY --chmod=0755 browser /opt/agentbox/browser
