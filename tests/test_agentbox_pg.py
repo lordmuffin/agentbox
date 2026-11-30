@@ -44,11 +44,16 @@ class AgentboxPg(unittest.TestCase):
             (self.bin / name).chmod(0o755)
         self.dir = self.tmp / "pg"
         self.log = self.tmp / "calls"
+        # The fake pg_ctl's server is PID 4242; in this /proc it is a postgres.
+        self.proc = self.tmp / "proc"
+        (self.proc / "4242").mkdir(parents=True)
+        (self.proc / "4242/comm").write_text("postgres\n")
         self.user = subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
 
     def run_pg(self, *args, **env):
         e = {"PATH": "/usr/bin:/bin", "AGENTBOX_PG_BINDIR": str(self.bin),
-             "AGENTBOX_PG_DIR": str(self.dir), "FAKE_LOG": str(self.log), **env}
+             "AGENTBOX_PG_DIR": str(self.dir), "AGENTBOX_PG_PROC": str(self.proc),
+             "FAKE_LOG": str(self.log), **env}
         return subprocess.run(["bash", str(SCRIPT), *args], env=e, capture_output=True,
                               text=True, timeout=30)
 
@@ -104,6 +109,33 @@ class AgentboxPg(unittest.TestCase):
         p = self.run_pg("status")
         self.assertEqual(p.returncode, 3)
         self.assertIn("stopped", p.stdout)
+
+    def test_a_pid_reused_after_a_container_restart_is_not_the_server(self):
+        # /tmp outlived the container; the old postmaster.pid's PID is now another process.
+        self.run_pg("start")
+        (self.proc / "4242/comm").write_text("claude\n")
+        sock_lock = self.dir / ".s.PGSQL.5432.lock"
+        sock_lock.write_text("4242\n")
+        p = self.run_pg("status")
+        self.assertEqual(p.returncode, 3)
+        self.assertIn("stopped", p.stdout)
+        # stop must not signal that process.
+        self.assertEqual(self.run_pg("stop").stdout, "agentbox-pg: not running\n")
+        self.assertFalse(any(c.endswith("stop") for c in self.calls("pg_ctl")))
+        # start clears the stale lock files (postgres refuses them while the PID lives) and starts.
+        p = self.run_pg("start")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse(sock_lock.exists())
+        self.assertEqual(sum(c.endswith(" start") for c in self.calls("pg_ctl")), 2)
+        self.assertEqual(len(self.calls("initdb")), 1)
+
+    def test_destroy_does_not_signal_a_reused_pid(self):
+        self.run_pg("start")
+        (self.proc / "4242/comm").write_text("claude\n")
+        p = self.run_pg("destroy")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse(any(c.endswith("stop") for c in self.calls("pg_ctl")))
+        self.assertFalse(self.dir.exists())
 
     def test_run_exports_the_connection_and_execs(self):
         p = self.run_pg("run", "sh", "-c", 'echo "$JARVIS_LIVE_TEST_DATABASE_URL $PGHOST $PGPORT $PGUSER"')
