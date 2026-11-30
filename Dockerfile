@@ -168,7 +168,9 @@ RUN TDD_PREBAKED=/opt/homelab-test-env scripts/tdd/prebake.sh
 # cache baked here, where the build has network. It is filled by the `uv sync --frozen` that
 # jarvis-voice's `make deps` runs, for server/ and linux/, plus the actionlint-py its
 # `make lint-workflows` runs through uvx, then proven complete by an offline sync of a copy at
-# another path (the editable builds resolve hatchling again there). Python is uv's own 3.12
+# another path (the editable builds resolve hatchling again there). linux/ syncs with
+# --all-extras: `uv run` re-validates the lock across every extra, so without piper-tts (the
+# optional `speech` extra) in the cache the offline run cannot resolve. Python is uv's own 3.12
 # (server/.python-version), so the cached cp312 wheels match the interpreter the pod's uv
 # picks. jarvis-voice is public on GitHub, so the clone needs no token, and both builds reach
 # github.com. JARVIS_VOICE_REF must be a commit on the GitHub mirror's main. Bump it and VERSION
@@ -194,7 +196,7 @@ RUN git clone --quiet "$JARVIS_VOICE_REPO" jarvis-voice \
 WORKDIR /src/jarvis-voice
 RUN uv python install --no-bin "$(cat server/.python-version)" \
  && (cd server && uv sync --frozen) \
- && (cd linux && uv sync --frozen) \
+ && (cd linux && uv sync --frozen --all-extras) \
  && uvx --from "actionlint-py==${ACTIONLINT_PY_VERSION}" actionlint -version \
  && cp -a /src/jarvis-voice /tmp/jv-offline \
  && rm -rf /tmp/jv-offline/server/.venv /tmp/jv-offline/linux/.venv \
