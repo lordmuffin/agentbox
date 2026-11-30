@@ -935,10 +935,19 @@ class TenantWorkflow(unittest.TestCase):
         (self.job,) = self.wf["jobs"].values()
         self.run = "\n".join(s.get("run", "") for s in self.job["steps"])
 
-    def test_runs_on_every_push_and_pr(self):
+    def test_runs_on_pull_requests_not_pushes(self):
+        # On purpose: a push to main is tested by build.yml; running this on push too ran it
+        # twice for every commit on a PR branch.
         on = triggers(self.wf)
-        self.assertIn("push", on)
         self.assertIn("pull_request", on)
+        self.assertIn("workflow_dispatch", on)
+        self.assertNotIn("push", on)
+
+    def test_a_newer_push_cancels_the_older_run(self):
+        group = self.wf["concurrency"]["group"]
+        self.assertTrue(group.startswith("tenant-"), group)
+        self.assertIn("github.event.pull_request.number", group)
+        self.assertIs(self.wf["concurrency"]["cancel-in-progress"], True)
 
     def test_homelab_gitops_is_pinned_to_a_commit(self):
         self.assertRegex(self.wf["env"]["HOMELAB_GITOPS_SHA"], r"^[0-9a-f]{40}$")
@@ -1011,12 +1020,79 @@ class SourceClone(unittest.TestCase):
 
 
 class TestWorkflow(unittest.TestCase):
-    def test_runs_on_every_push_and_pr_without_secrets(self):
+    def test_runs_on_pull_requests_not_pushes_and_uses_no_secrets(self):
+        # On purpose: a push to main is tested by build.yml's "Unit and static tests" step.
         text = TESTS.read_text()
-        on = triggers(yaml.safe_load(text))
-        self.assertIn("push", on)
+        wf = yaml.safe_load(text)
+        on = triggers(wf)
         self.assertIn("pull_request", on)
+        self.assertIn("workflow_dispatch", on)
+        self.assertNotIn("push", on)
         self.assertNotIn("${{ secrets.", text)
+
+    def test_a_newer_push_cancels_the_older_run(self):
+        concurrency = yaml.safe_load(TESTS.read_text())["concurrency"]
+        self.assertTrue(concurrency["group"].startswith("test-"), concurrency["group"])
+        self.assertIn("github.event.pull_request.number", concurrency["group"])
+        self.assertIs(concurrency["cancel-in-progress"], True)
+
+
+FORGEJO_WORKFLOWS = sorted((ROOT / ".forgejo/workflows").glob("*.yml"))
+UNIT_TESTS_CMD = "unittest discover -s tests -t ."
+
+
+def runs_unit_tests(job):
+    return any(UNIT_TESTS_CMD in step.get("run", "") for step in job.get("steps", []))
+
+
+def fires_on(wf, event, branch=None):
+    """Whether `wf` starts on `event` (and, for a push, on `branch`)."""
+    on = triggers(wf)
+    if isinstance(on, str):
+        on = {on: None}
+    elif isinstance(on, list):
+        on = {e: None for e in on}
+    if event not in on:
+        return False
+    branches = (on[event] or {}).get("branches")
+    return branches is None or branch is None or branch in branches
+
+
+class ForgejoWorkflowBudget(unittest.TestCase):
+    """Every job is bounded, and each event runs the unit tests exactly once."""
+
+    def test_every_job_has_an_integer_timeout(self):
+        self.assertTrue(FORGEJO_WORKFLOWS)
+        for path in FORGEJO_WORKFLOWS:
+            for name, job in yaml.safe_load(path.read_text())["jobs"].items():
+                timeout = job.get("timeout-minutes")
+                self.assertIsInstance(timeout, int, f"{path.name}:{name} has no integer timeout-minutes")
+                self.assertNotIsInstance(timeout, bool, f"{path.name}:{name}")
+                self.assertGreater(timeout, 0, f"{path.name}:{name}")
+
+    def count_runs(self, event, branch=None):
+        found = []
+        for path in FORGEJO_WORKFLOWS:
+            wf = yaml.safe_load(path.read_text())
+            if fires_on(wf, event, branch):
+                found += [f"{path.name}:{name}" for name, job in wf["jobs"].items() if runs_unit_tests(job)]
+        return found
+
+    def test_a_push_to_main_runs_the_unit_tests_once(self):
+        self.assertEqual(self.count_runs("push", "main"), ["build.yml:build-and-push-buildkit"])
+
+    def test_a_pull_request_runs_the_unit_tests_once(self):
+        self.assertEqual(self.count_runs("pull_request"), ["test.yml:test"])
+
+    def test_a_push_to_a_branch_runs_no_unit_tests(self):
+        self.assertEqual(self.count_runs("push", "feature/x"), [])
+
+    def test_the_counter_sees_a_second_run(self):
+        # The guard itself: a workflow that also fired on push would be counted.
+        wf = yaml.safe_load(TESTS.read_text())
+        wf[True]["push"] = None
+        self.assertTrue(fires_on(wf, "push", "main"))
+        self.assertTrue(any(runs_unit_tests(job) for job in wf["jobs"].values()))
 
 
 # --- LifeOS core services (README §LifeOS) ------------------------------------------------
@@ -1279,8 +1355,9 @@ class JarvisVoiceTools(unittest.TestCase):
         self.assertNotIn("--mount=type=secret", runs)
         self.assertIn('checkout --quiet "${JARVIS_VOICE_REF}"', runs)
         self.assertIn('uv python install --no-bin "$(cat server/.python-version)"', runs)
-        for project in ("server", "linux"):
-            self.assertIn(f"(cd {project} && uv sync --frozen)", runs)
+        # linux/ syncs with --all-extras so the optional piper-tts is in the cache (1aae097).
+        for project, flags in (("server", ""), ("linux", " --all-extras")):
+            self.assertIn(f"(cd {project} && uv sync --frozen{flags})", runs)
             self.assertIn(f"(cd /tmp/jv-offline/{project} && UV_OFFLINE=1 uv sync --frozen", runs)
         # Baked pinned; then run unpinned and offline, as the pod's Makefile runs it.
         self.assertRegex(self.text, r"ARG ACTIONLINT_PY_VERSION=\d+(\.\d+){3}\n")
