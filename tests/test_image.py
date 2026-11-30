@@ -1384,8 +1384,10 @@ class JarvisVoiceTools(unittest.TestCase):
         self.assertIn('uv python install --no-bin "$(cat server/.python-version)"', runs)
         # linux syncs every extra so the piper-tts cache is baked (1aae097).
         for project, flags in (("server", ""), ("linux", " --all-extras")):
-            self.assertIn(f"(cd {project} && uv sync --frozen{flags})", runs)
+            self.assertIn(f"(cd {project} && uv sync --frozen{flags}", runs)
             self.assertIn(f"(cd /tmp/jv-offline/{project} && UV_OFFLINE=1 uv sync --frozen", runs)
+        # linux also runs `uv run --all-extras` online, to warm the index pages uv run resolves from.
+        self.assertIn("(cd linux && uv sync --frozen --all-extras && uv run --all-extras pytest --version)", runs)
         # Baked pinned; then run unpinned and offline, as the pod's Makefile runs it.
         self.assertRegex(self.text, r"ARG ACTIONLINT_PY_VERSION=\d+(\.\d+){3}\n")
         online = runs.index('uvx --from "actionlint-py==${ACTIONLINT_PY_VERSION}" actionlint -version')
