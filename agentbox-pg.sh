@@ -20,6 +20,7 @@ DATA=$PG_DIR/data
 MARKER=$PG_DIR/.agentbox-pg
 LOG=$PG_DIR/postgres.log
 HOST=127.0.0.1
+PROC=${AGENTBOX_PG_PROC:-/proc}
 
 die() {
   printf 'agentbox-pg: %s\n' "$*" >&2
@@ -55,7 +56,17 @@ check_settings() {
 
 initialized() { [ -f "$DATA/PG_VERSION" ]; }
 
-running() { initialized && "$PG_BINDIR/pg_ctl" -D "$DATA" status >/dev/null 2>&1; }
+# pg_ctl status only asks whether postmaster.pid's PID is alive. The pod's /tmp outlives an
+# agent-container restart, and every process in the pod is ours, so after a restart that PID
+# can be an unrelated process (pg_ctl stop would signal it). It is our server only if that
+# process is a postgres.
+running() {
+  initialized && "$PG_BINDIR/pg_ctl" -D "$DATA" status >/dev/null 2>&1 || return 1
+  local pid
+  pid=$(sed -n 1p "$DATA/postmaster.pid" 2>/dev/null)
+  case $pid in '' | *[!0-9]*) return 1 ;; esac
+  [ "$(cat "$PROC/$pid/comm" 2>/dev/null)" = postgres ]
+}
 
 # The port the running server listens on (postmaster.pid line 4), else the configured one.
 port() {
@@ -104,6 +115,9 @@ cmd_start() {
   [ -x "$PG_BINDIR/pg_ctl" ] || die "no PostgreSQL server in $PG_BINDIR (set AGENTBOX_PG_BINDIR)"
   initialized || init
   if ! running; then
+    # Left by a server that died with its container: postgres refuses to start while their
+    # PID is alive, and here it may be anything's.
+    rm -f -- "$DATA/postmaster.pid" "$PG_DIR"/.s.PGSQL.*.lock
     if ! "$PG_BINDIR/pg_ctl" -D "$DATA" -l "$LOG" -w -t 60 -o "-p $PG_PORT" start >/dev/null; then
       [ -r "$LOG" ] && tail -n 20 "$LOG" >&2
       die "start failed; log: $LOG"
