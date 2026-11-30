@@ -14,6 +14,7 @@ Ported from homelab-gitops tests/tdd/test_agentbox.py when the image moved here.
   every main commit and moves deploy/lab; release.yml retags the image lab ran as
   v<VERSION> (never overwriting one) and moves deploy/live (deploy/README.md).
 """
+import importlib.util
 import os
 import re
 import shutil
@@ -863,6 +864,43 @@ class BuildWorkflow(unittest.TestCase):
         names = [s.get("name", "") for s in self.build_job()["steps"]]
         self.assertLess(names.index("Unit and static tests"), names.index("Build and push"))
         self.assertLess(names.index("Unit and static tests"), names.index("Retag an image with the same inputs"))
+
+    def build_command(self):
+        steps = {s.get("name"): s for s in self.build_job()["steps"]}
+        run = steps["Build and push"]["run"].replace("\\\n", " ")
+        (cmd,) = [l for l in run.splitlines() if " build --frontend" in l]
+        return cmd
+
+    def test_the_build_imports_and_exports_the_registry_cache(self):
+        cmd = self.build_command()
+        self.assertIn('--import-cache "type=registry,ref=$IMAGE:buildcache"', cmd)
+        self.assertRegex(cmd, r'--export-cache "type=registry,ref=\$IMAGE:buildcache,[^"]*"')
+
+    def test_the_cache_export_is_min_and_cannot_fail_the_build(self):
+        (opts,) = re.findall(r'--export-cache "([^"]*)"', self.build_command())
+        opts = opts.split(",")
+        self.assertIn("mode=min", opts)
+        self.assertNotIn("mode=max", opts)  # max would export the private clones
+        self.assertIn("ignore-error=true", opts)
+        self.assertIn("image-manifest=true", opts)
+        self.assertIn("oci-mediatypes=true", opts)
+
+    def test_no_other_tag_is_a_cache_ref(self):
+        refs = re.findall(r'ref=([^,"\s]+)', self.build_command())
+        self.assertEqual(refs, ["$IMAGE:buildcache", "$IMAGE:buildcache"])  # import, export
+        self.assertNotRegex(self.text, r"cache-(from|to)")
+
+    def test_buildcache_is_not_a_deployable_or_checked_tag(self):
+        spec = importlib.util.spec_from_file_location("channel_under_test", ROOT / "deploy/channel.py")
+        channel = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(channel)
+        self.assertIsNone(channel.TAG.match("buildcache"))  # v<semver> or sha-<7>
+        # ctx-<key> is 16 hex characters (channel.py key).
+        self.assertIsNone(re.fullmatch(r"ctx-[0-9a-f]{16}", "buildcache"))
+
+    def test_the_cache_adds_no_secret(self):
+        self.assertEqual(set(re.findall(r"secrets\.([A-Za-z0-9_]+)", self.text)),
+                         {"BUILDKIT_CA", "BUILDKIT_CERT", "BUILDKIT_KEY", "REGISTRY_TOKEN", "SOURCE_READ_TOKEN"})
 
     def test_talks_mtls_to_the_cluster_builder(self):
         for needle in (ADDR, "--tlscacert", "--tlscert", "--tlskey",
