@@ -4,8 +4,7 @@ The container image behind the `agentbox` StatefulSet on k3s2: herdr, herd, Clau
 Gemini CLI, Copilot CLI and tetherd in one image, plus the entrypoint that resumes herd plans after a restart.
 
 - Image: `git.apj.dev/lordmuffin/agentbox:sha-<7>` for every `main` commit and
-  `:v<VERSION>` for a release (Forgejo), plus `ghcr.io/lordmuffin/agentbox:v<VERSION>` from
-  the GitHub mirror's build. linux/amd64 only.
+  `:v<VERSION>` for a release. No GHCR image is built. linux/amd64 only.
 - Built by `.forgejo/workflows/build.yml` on the in-cluster buildkitd, which also moves the
   `deploy/lab` branch; `.forgejo/workflows/release.yml` turns a `v<VERSION>` tag into the
   release image and moves `deploy/live` ([deploy/README.md](deploy/README.md)).
@@ -305,13 +304,40 @@ first.
 ## Bumping
 
 1. Change the pin and its sha256 in the `Dockerfile`, or change the scripts.
-2. Merge to `main`. The build pushes `sha-<7>` and moves `deploy/lab` to it.
+2. Merge to `main`. The build runs the unit tests, pushes `sha-<7>` and moves `deploy/lab` to it.
+   The first build after a Dockerfile change is cold; later ones reuse the registry cache (§CI).
+   The npm install layer should show `CACHED` in the log of a build that only bumps `TETHER_REF`.
 3. To release, bump `VERSION` in a PR, merge it, and once `deploy/lab` has that commit push
    the tag `v<VERSION>` on it. `release.yml` retags lab's image and moves `deploy/live`
    ([deploy/README.md](deploy/README.md) §Release flow).
 4. Until homelab-gitops swaps to the tenant, k3s2 still runs the StatefulSet pin in
    homelab-gitops `apps/services/agentbox/`: bump it there to the new `v<VERSION>@<digest>`
    by hand, as before. A pin ahead of its image leaves `agentbox-0` in `ImagePullBackOff`.
+
+## CI
+
+Every workflow is in `.forgejo/workflows/` and every job has a `timeout-minutes`. Nothing runs
+from `.github/`: the GitHub mirror build is retired.
+
+| Workflow | Runs on | Does |
+|---|---|---|
+| `test.yml` | pull request, manual | unit and static tests (15 min) |
+| `tenant.yml` | pull request, manual | Flux tenant lint and `tests/deploy/` (20 min) |
+| `build.yml` | push to `main`, manual | unit tests, then the image build and push (45 min), then moves `deploy/lab` (10 min) |
+| `release.yml` | `v*` tag, manual | waits for lab's image, retags it, moves `deploy/live` (40 min) |
+
+- Tests run once per event: a PR is tested by `test.yml`, a push to `main` by the test step in
+  `build.yml`, and a branch with no PR is not tested on push. `tests/test_image.py` fails if a
+  second job runs them for the same event.
+- The image build imports and exports a registry cache at `git.apj.dev/lordmuffin/agentbox:buildcache`.
+  It exports with `mode=min` (only the final image's layers), because the package may be readable by
+  other signed-in users and `mode=max` would also push the intermediate stages, which hold the private
+  tether and herd clones. The cost is that intermediate stages rebuild after a buildkitd restart.
+  `buildcache` is not a deployable tag, and a build works without it.
+- `move-lab` and `promote` run on `${{ vars.LIGHT_RUNNER || 'ubuntu-latest' }}`. Until the repository
+  variable `LIGHT_RUNNER` is set to a label the light runner offers, they stay on full runner pods.
+  The test, tenant and build jobs always use full pods.
+- Background and the platform side: homelab-gitops `docs/ci-efficiency.md`.
 
 ## Tests
 
@@ -331,5 +357,5 @@ for the checks that read platform files or render; see [deploy/README.md](deploy
 | Secret | Source |
 |---|---|
 | `BUILDKIT_CA`, `BUILDKIT_CERT`, `BUILDKIT_KEY` | k3s2 Secret `buildkit/buildkit-client-tls` (homelab-gitops `docs/buildkit.md` §Clients). Refresh after cert-manager renews it, next on 2027-09-26. |
-| `REGISTRY_TOKEN` | Forgejo token for user `lordmuffin`, scope `write:package`: the Forgejo build pushes `git.apj.dev/lordmuffin/agentbox`. (`GHCR_TOKEN`, `op://HomeLab/GHCR push token/token`, is now only for the GitHub mirror's build.) |
+| `REGISTRY_TOKEN` | Forgejo token for user `lordmuffin`, scope `write:package`: the Forgejo build pushes `git.apj.dev/lordmuffin/agentbox`. |
 | `SOURCE_READ_TOKEN` | `op://HomeLab/agentbox build read token/token`: Forgejo user `agentbox-build`, Read on lordmuffin/tether and lordmuffin/herd, scope `read:repository`. Forgejo refuses secret names that start with `FORGEJO_`. |

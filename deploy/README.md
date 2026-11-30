@@ -30,7 +30,8 @@ prunes nothing.
 
 The jarvis-voice pattern (homelab-gitops `docs/release-channels.md`), on Forgejo Actions:
 
-1. **Every push to `main`** (`.forgejo/workflows/build.yml`) makes the commit's image,
+1. **Every push to `main`** (`.forgejo/workflows/build.yml`) runs the unit tests (the only run
+   for that push), then makes the commit's image,
    `git.apj.dev/lordmuffin/agentbox:sha-<7>`, then force-moves `deploy/lab` to that commit
    plus one generated commit that pins `k8s/components/image-lab` to it. When nothing the
    image is made of changed (only `deploy/`, tests, docs, workflows or `VERSION`), the
@@ -42,6 +43,11 @@ The jarvis-voice pattern (homelab-gitops `docs/release-channels.md`), on Forgejo
    existing tag with another digest), and force-moves `deploy/live` to the commit plus a
    pin of `k8s/components/image-live`.
 3. Each cluster's stub GitRepository (interval 1m) picks the move up.
+
+The jobs that only run a script and a git push, `move-lab` in `build.yml` and `promote` in
+`release.yml`, use the light lane: `runs-on: ${{ vars.LIGHT_RUNNER || 'ubuntu-latest' }}`. With the
+repository variable `LIGHT_RUNNER` unset they run on a full runner pod as before. The image build
+stays on the full pod and uses a registry cache (`agentbox:buildcache`; root README §CI).
 
 **Rollback** is a workflow dispatch, never a hand push: `release.yml` with an older tag
 (live), or `build.yml` on an older `main` commit (lab).
@@ -57,7 +63,8 @@ lints. The deploy branches are the only place CI writes a pin.
   platform files; they skip otherwise.
 - `.forgejo/workflows/tenant.yml`: homelab-gitops' `scripts/flux_tenant_lint` for k3s2
   and prod, then `tests/deploy/` against homelab-gitops pinned at `HOMELAB_GITOPS_SHA`.
-  Bump that SHA on purpose.
+  Bump that SHA on purpose. It runs on pull requests and by hand, not on push: a change to
+  `deploy/` reaches `main` through a PR that ran it.
 
 By hand, from a homelab-gitops checkout:
 

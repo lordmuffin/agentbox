@@ -108,12 +108,13 @@ ENV PATH=/usr/local/go/bin:/opt/node/bin:$PATH \
 # --- sources: the private repos, cloned with the read token from a BuildKit secret.
 # The token is mounted for this RUN only, so it never lands in a layer, and it goes
 # in a -c header, so it is never in a URL or .git/config.
-# SOURCE_BASE picks the host: git.apj.dev (Forgejo build, a LAN address) or
-# github.com/lordmuffin (GitHub build, .github/workflows/build.yml). The secret id stays
-# forgejo_read_token for both; on GitHub it holds a GitHub token with read access to
-# lordmuffin/tether, lordmuffin/herd and lordmuffin/homelab-gitops, sent as git's basic auth.
-# A repo cloned here must exist as a GitHub mirror and be in that token's Contents: read list,
-# or the GitHub build fails with "repository not found".
+# SOURCE_BASE picks the host: git.apj.dev (the Forgejo build, a LAN address) by default. The
+# github.com/lordmuffin form is a break-glass path built by hand, no workflow runs it: pass
+# SOURCE_BASE=https://github.com/lordmuffin and a GitHub token with Contents: read on
+# lordmuffin/tether, lordmuffin/herd and lordmuffin/homelab-gitops as the BuildKit secret
+# forgejo_read_token (the id stays the same); it is sent as git's basic auth.
+# A repo cloned here must exist as a GitHub mirror and be in that token's list,
+# or that build fails with "repository not found".
 FROM toolchains AS sources
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git make \
@@ -169,7 +170,7 @@ RUN make install PREFIX=/usr/local DESTDIR=/out
 # The pod has no PyPI egress, so `make test` needs its pinned tools and a wheelhouse
 # baked in here, where the build has network. scripts/tdd/prebake.sh in a checkout of
 # homelab-gitops pinned to a main commit does it; `agentbox-build` needs Read on that repo,
-# and the GitHub build needs the repo's GitHub mirror plus Contents: read on it (§sources).
+# and the hand-run GitHub build needs the repo's GitHub mirror plus Contents: read on it (§sources).
 # HOMELAB_GITOPS_REF must be a commit on main: the mirror pushes branches, not loose commits.
 # Same base digest as the final image, so the wheels match its python3. Bump
 # HOMELAB_GITOPS_REF and VERSION together when tools.versions or requirements-dev.txt change.
@@ -200,7 +201,7 @@ RUN TDD_PREBAKED=/opt/homelab-test-env scripts/tdd/prebake.sh
 # --all-extras: `uv run` re-validates the lock across every extra, so without piper-tts (the
 # optional `speech` extra) in the cache the offline run cannot resolve. Python is uv's own 3.12
 # (server/.python-version), so the cached cp312 wheels match the interpreter the pod's uv
-# picks. jarvis-voice is public on GitHub, so the clone needs no token, and both builds reach
+# picks. jarvis-voice is public on GitHub, so the clone needs no token, and the build reaches
 # github.com. JARVIS_VOICE_REF must be a commit on the GitHub mirror's main. Bump it and VERSION
 # together when server/uv.lock, linux/uv.lock or server/.python-version change; until then uv
 # in the pod fails on a changed dependency (network disabled, not in the cache).
