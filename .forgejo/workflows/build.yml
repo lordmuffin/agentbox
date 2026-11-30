@@ -16,6 +16,13 @@ name: Build agentbox image
 # just retags that image as its own sha-<7>. So a deploy/-only merge reaches lab in a
 # minute, with the same digest as before.
 #
+# A build also reads and writes a registry cache, git.apj.dev/lordmuffin/agentbox:buildcache,
+# because buildkitd's own cache is an emptyDir and a restart leaves the next build cold. The
+# build works with no cache: a missing one on the first build only warns, and a failed
+# export (ignore-error=true) does not fail it. buildcache is a cache, not an image anyone
+# runs: it is not sha-<7>, ctx-<key> or v<semver>, so deploy/channel.py refuses it and
+# nothing pins, retags or promotes it.
+#
 # Forgejo only. The image clones the private lordmuffin/tether and lordmuffin/herd
 # from git.apj.dev, which resolves even in public DNS to a LAN address
 # (192.168.10.20). The read token for those two repos is the SOURCE_READ_TOKEN
@@ -158,6 +165,13 @@ jobs:
             [ "$i" = 5 ] && exit 1
             sleep 3
           done
+          # Registry cache, mode=min: it holds only the final image's layers, which the image
+          # already ships. mode=max would also export every intermediate stage, including the
+          # clones of the private tether and herd sources, to a package that signed-in Forgejo
+          # users may be able to pull. The price is that the intermediate stages are rebuilt
+          # after a buildkitd restart. image-manifest=true and oci-mediatypes=true store the
+          # cache as an ordinary OCI image, which Forgejo's registry accepts. The credentials
+          # in $RUNNER_TEMP/docker/config.json cover the push.
           buildctl --addr tcp://buildkitd.buildkit.svc.cluster.local:1234 \
             --tlscacert "$tls/ca.crt" --tlscert "$tls/tls.crt" --tlskey "$tls/tls.key" \
             --tlsservername buildkitd.buildkit.svc.cluster.local \
@@ -165,6 +179,8 @@ jobs:
             --local context=. --local dockerfile=. \
             --secret id=forgejo_read_token,src="$RUNNER_TEMP/forgejo-read-token" \
             --opt platform=linux/amd64 \
+            --import-cache type=registry,ref=$IMAGE:buildcache \
+            --export-cache type=registry,ref=$IMAGE:buildcache,mode=min,image-manifest=true,oci-mediatypes=true,ignore-error=true \
             --opt label:org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }} \
             --opt label:org.opencontainers.image.revision=${{ github.sha }} \
             --output "type=image,\"name=$IMAGE:${{ steps.version.outputs.tag }},$IMAGE:${{ steps.version.outputs.key }}\",push=true" \

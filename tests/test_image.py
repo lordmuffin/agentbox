@@ -864,6 +864,40 @@ class BuildWorkflow(unittest.TestCase):
         self.assertLess(names.index("Unit and static tests"), names.index("Build and push"))
         self.assertLess(names.index("Unit and static tests"), names.index("Retag an image with the same inputs"))
 
+    def build_run(self):
+        steps = {s.get("name"): s for s in self.build_job()["steps"]}
+        return steps["Build and push"]["run"]
+
+    def test_build_imports_and_exports_the_registry_cache(self):
+        run = self.build_run()
+        self.assertIn("--import-cache type=registry,ref=$IMAGE:buildcache", run)
+        self.assertRegex(run, r"--export-cache type=registry,ref=\$IMAGE:buildcache,")
+
+    def test_cache_export_is_mode_min_and_cannot_fail_the_build(self):
+        export = re.search(r"--export-cache (\S+)", self.build_run()).group(1)
+        opts = export.split(",")
+        self.assertIn("mode=min", opts)
+        self.assertNotIn("mode=max", opts)
+        self.assertIn("ignore-error=true", opts)
+        self.assertIn("image-manifest=true", opts)
+        self.assertIn("oci-mediatypes=true", opts)
+
+    def test_no_other_tag_is_a_cache_ref(self):
+        refs = re.findall(r"--(?:import|export)-cache \S*?ref=([^,\s]+)", self.build_run())
+        self.assertEqual(refs, ["$IMAGE:buildcache", "$IMAGE:buildcache"])
+
+    def test_buildcache_is_not_a_deployable_tag(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("channel_under_test", ROOT / "deploy/channel.py")
+        channel = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(channel)
+        # deploy/channel.py refuses it as a pin; the real tags still pass.
+        self.assertIsNone(channel.TAG.match("buildcache"))
+        for deployable in ("sha-1234abc", "v1.2.3"):
+            self.assertTrue(channel.TAG.match(deployable), deployable)
+        # Nor is it a ctx-<key> name, which the retag path looks up.
+        self.assertFalse("buildcache".startswith("ctx-"))
+
     def test_talks_mtls_to_the_cluster_builder(self):
         for needle in (ADDR, "--tlscacert", "--tlscert", "--tlskey",
                        "--tlsservername buildkitd.buildkit.svc.cluster.local"):
