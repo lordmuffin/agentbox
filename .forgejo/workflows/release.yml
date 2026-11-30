@@ -35,7 +35,10 @@ concurrency:
 jobs:
   promote:
     name: Promote lab's image to live
-    runs-on: ubuntu-latest
+    # Light lane: this job only polls git, makes a few curl calls to the registry and
+    # runs one stdlib python script (deploy/channel.py), well inside the lane's 0.5 CPU
+    # and 512 MB cap. It builds nothing. LIGHT_RUNNER is unset until the lane exists.
+    runs-on: ${{ vars.LIGHT_RUNNER || 'ubuntu-latest' }}
     # The wait for deploy/lab polls for up to 30 minutes; the rest takes a minute or two.
     timeout-minutes: 40
     permissions:

@@ -33,6 +33,7 @@ WORKFLOW = ROOT / ".forgejo/workflows/build.yml"
 TESTS = ROOT / ".forgejo/workflows/test.yml"
 RELEASE = ROOT / ".forgejo/workflows/release.yml"
 TENANT = ROOT / ".forgejo/workflows/tenant.yml"
+LIGHT_RUNS_ON = "${{ vars.LIGHT_RUNNER || 'ubuntu-latest' }}"
 GH_WORKFLOW = ROOT / ".github/workflows/build.yml"
 IMAGE = "ghcr.io/lordmuffin/agentbox"  # the GitHub build
 FORGEJO_IMAGE = "git.apj.dev/lordmuffin/agentbox"
@@ -855,9 +856,11 @@ class BuildWorkflow(unittest.TestCase):
     def test_every_job_on_a_k3s2_runner_pod(self):
         # buildkitd's NetworkPolicy admits only the forgejo-runner namespace, and
         # runner-01 also offers self-hosted.
+        # On purpose: move-lab only runs a stdlib script and a git push, so it goes to the
+        # light lane; only the buildctl job needs a k3s2 runner pod.
         self.assertEqual(set(self.wf["jobs"]), {"build-and-push-buildkit", "move-lab"})
-        for job in self.wf["jobs"].values():
-            self.assertIn(job["runs-on"], ("docker", "ubuntu-latest"))
+        self.assertIn(self.wf["jobs"]["build-and-push-buildkit"]["runs-on"], ("docker", "ubuntu-latest"))
+        self.assertEqual(self.wf["jobs"]["move-lab"]["runs-on"], LIGHT_RUNS_ON)
 
     def test_unit_tests_run_before_the_build(self):
         names = [s.get("name", "") for s in self.build_job()["steps"]]
@@ -956,8 +959,9 @@ class ReleaseWorkflow(unittest.TestCase):
         for name in re.findall(r"secrets\.([A-Za-z0-9_]+)", self.text):
             self.assertNotRegex(name, r"^(FORGEJO|GITEA|GITHUB)_", name)
 
-    def test_on_a_k3s2_runner_pod(self):
-        self.assertIn(self.job["runs-on"], ("docker", "ubuntu-latest"))
+    def test_on_the_light_lane(self):
+        # On purpose: it builds nothing; it polls git, calls the registry and pushes a branch.
+        self.assertEqual(self.job["runs-on"], LIGHT_RUNS_ON)
 
 
 class TenantWorkflow(unittest.TestCase):
@@ -1090,6 +1094,45 @@ def fires_on(wf, event, branch=None):
         return False
     branches = (on[event] or {}).get("branches")
     return branches is None or branch is None or branch in branches
+
+
+class LightLane(unittest.TestCase):
+    """Jobs that fit the light lane (0.5 CPU, 512 MB) say so, and run nothing heavy."""
+
+    # Matched where a command starts, so a header name like docker-content-digest is fine.
+    HEAVY = ("buildctl", "docker", "unittest", "pip install", "npm", "go")
+
+    def light_jobs(self):
+        for path in FORGEJO_WORKFLOWS:
+            for name, job in yaml.safe_load(path.read_text())["jobs"].items():
+                if "LIGHT_RUNNER" in str(job.get("runs-on")):
+                    yield path, name, job
+
+    def test_no_workflow_uses_a_bare_light_label(self):
+        for path in FORGEJO_WORKFLOWS:
+            for name, job in yaml.safe_load(path.read_text())["jobs"].items():
+                self.assertNotEqual(str(job["runs-on"]).strip(), "light", f"{path.name}:{name}")
+            self.assertNotRegex(path.read_text(), r"runs-on:\s*light\s*$")
+
+    def test_the_light_jobs_are_move_lab_and_promote(self):
+        self.assertEqual(sorted(f"{p.name}:{n}" for p, n, _ in self.light_jobs()),
+                         ["build.yml:move-lab", "release.yml:promote"])
+
+    def test_light_jobs_have_a_timeout_and_no_heavy_step(self):
+        for path, name, job in self.light_jobs():
+            self.assertIsInstance(job.get("timeout-minutes"), int, f"{path.name}:{name}")
+            for step in job["steps"]:
+                run = step.get("run", "")
+                for word in self.HEAVY:
+                    self.assertNotRegex(run, rf"(?m)(?:^|[;&|(`]|\bthen\b|\bdo\b)\s*{re.escape(word)}(?![\w.-])",
+                                        f"{path.name}:{name} step {step.get('name')} runs {word}")
+
+    def test_the_build_job_and_the_tests_stay_off_the_light_lane(self):
+        build = yaml.safe_load(WORKFLOW.read_text())["jobs"]["build-and-push-buildkit"]
+        self.assertNotIn("LIGHT_RUNNER", str(build["runs-on"]))
+        for path in (TESTS, TENANT):
+            for job in yaml.safe_load(path.read_text())["jobs"].values():
+                self.assertNotIn("LIGHT_RUNNER", str(job["runs-on"]))
 
 
 class ForgejoWorkflowBudget(unittest.TestCase):

@@ -209,7 +209,11 @@ jobs:
   move-lab:
     name: Move deploy/lab
     needs: build-and-push-buildkit
-    runs-on: ubuntu-latest
+    # Light lane: one stdlib python script (deploy/channel.py) and a git commit and push,
+    # well inside the lane's 0.5 CPU and 512 MB cap. It builds nothing and needs no
+    # buildkitd, so it need not sit on a k3s2 runner pod. LIGHT_RUNNER is unset until the
+    # lane exists.
+    runs-on: ${{ vars.LIGHT_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: write
