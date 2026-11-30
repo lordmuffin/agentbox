@@ -15,12 +15,20 @@ name: Flux tenant
 # changed in scripts/flux_tenant_lint/). It is a private repo: SOURCE_READ_TOKEN
 # (Forgejo user agentbox-build, Read on it, the same secret the image build uses) reaches
 # git only as a header, never in a URL or .git/config.
+#
+# It runs on every pull request (and by hand), not on a push to main: deploy/ reaches main
+# through a pull request that already passed it, and build.yml tests main. A newer push to
+# the same pull request cancels the run in flight.
 on:
-  push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: tenant-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 env:
   HOMELAB_GITOPS_SHA: 8157a8e6536689c53d86f471629001be2db0ec82
@@ -29,6 +37,7 @@ jobs:
   tenant-lint:
     name: Tenant lint and deploy tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4

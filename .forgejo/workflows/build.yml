@@ -16,6 +16,9 @@ name: Build agentbox image
 # just retags that image as its own sha-<7>. So a deploy/-only merge reaches lab in a
 # minute, with the same digest as before.
 #
+# This is the one run of the unit tests for a push to main (test.yml and tenant.yml run on
+# pull requests only). They stay the first step, before any build or retag.
+#
 # Forgejo only. The image clones the private lordmuffin/tether and lordmuffin/herd
 # from git.apj.dev, which resolves even in public DNS to a LAN address
 # (192.168.10.20). The read token for those two repos is the SOURCE_READ_TOKEN
@@ -45,6 +48,7 @@ jobs:
   build-and-push-buildkit:
     name: Build and push image (buildkitd)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       IMAGE: git.apj.dev/lordmuffin/agentbox
     outputs:
@@ -192,6 +196,7 @@ jobs:
     name: Move deploy/lab
     needs: build-and-push-buildkit
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:

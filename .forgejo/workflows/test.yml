@@ -1,17 +1,25 @@
 name: Test
 
-# Unit and static tests on every push and pull request. No secrets.
+# Unit and static tests on every pull request (and by hand). No secrets.
+# A push to main is not run here: build.yml runs the same tests as its first step, so
+# main is tested once. A branch with no pull request is not tested until one opens.
+# A newer push to the same pull request cancels the run in flight.
 on:
-  push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
     name: Unit and static tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
