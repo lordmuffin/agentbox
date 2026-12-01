@@ -387,6 +387,76 @@ class TsfShell(unittest.TestCase):
                 self.assertEqual(list(self.run_dir.iterdir()), [])
 
 
+class ArenaShell(unittest.TestCase):
+    """Sources entrypoint.sh and runs arena_setup (tether docs/arena.md) against a fake claude."""
+
+    def setUp(self):
+        if 'if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi' not in ENTRYPOINT.read_text():
+            self.fail("entrypoint.sh runs main when sourced; not sourcing it")
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.calls = self.tmp / "claude.calls"
+        claude = self.bin / "claude"
+        claude.write_text(f'#!/bin/sh\necho "$*" >>{self.calls}\n')
+        claude.chmod(0o755)
+
+    def run_arena(self, **env):
+        script = 'source "$1" && arena_setup && env | grep "^TETHER_ARENA" || true'
+        base = {"PATH": f"{self.bin}:{os.environ['PATH']}", "HOME": str(self.tmp)}
+        p = subprocess.run(["bash", "-c", script, "bash", str(ENTRYPOINT)],
+                           env={**base, **env}, capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stderr, "")
+        logs = [l for l in p.stdout.splitlines() if l.startswith("agentbox: ")]
+        out = dict(l.split("=", 1) for l in p.stdout.splitlines() if l.startswith("TETHER_ARENA"))
+        calls = self.calls.read_text().splitlines() if self.calls.exists() else []
+        return logs, out, calls
+
+    def test_start_tetherd_runs_it_before_tetherd(self):
+        start = ENTRYPOINT.read_text().split("start_tetherd() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(start.index("arena_setup"), start.index("tetherd serve"))
+
+    def test_creates_the_default_scratch_repo_and_registers_tetherd_mcp(self):
+        logs, out, calls = self.run_arena(TETHER_ARENA="true")
+        repo = self.tmp / "git" / "arena-scratch"
+        self.assertEqual(out, {"TETHER_ARENA": "true", "TETHER_ARENA_REPO": "git/arena-scratch"})
+        self.assertTrue((repo / ".git").is_dir())
+        head = subprocess.run(["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(head, "main")
+        self.assertEqual(calls, ["mcp remove --scope user tether", "mcp add --scope user tether -- tetherd mcp"])
+        self.assertEqual(logs, [f"agentbox: tetherd arena: created {repo}",
+                                "agentbox: tetherd arena on (repo git/arena-scratch)"])
+        # A second start keeps the repo as it is.
+        logs, out, _ = self.run_arena(TETHER_ARENA="true")
+        self.assertEqual(logs, ["agentbox: tetherd arena on (repo git/arena-scratch)"])
+
+    def test_an_absolute_repo_is_used_as_given(self):
+        repo = self.tmp / "elsewhere"
+        logs, out, _ = self.run_arena(TETHER_ARENA="1", TETHER_ARENA_REPO=str(repo))
+        self.assertEqual(out["TETHER_ARENA_REPO"], str(repo))
+        self.assertTrue((repo / ".git").is_dir())
+
+    def test_a_repo_that_cannot_be_created_turns_the_arena_off(self):
+        (self.tmp / "blocked").write_text("a file, not a directory")
+        logs, out, calls = self.run_arena(TETHER_ARENA="true", TETHER_ARENA_REPO="blocked/arena",
+                                          TETHER_ARENA_MAX_TURNS="20")
+        self.assertEqual(out, {"TETHER_ARENA_MAX_TURNS": "20"})
+        self.assertEqual(calls, [])
+        self.assertIn("tetherd arena off: could not create", logs[-1])
+
+    def test_arena_off_touches_nothing(self):
+        for v in (None, "0", "false"):
+            with self.subTest(v=v):
+                env = {} if v is None else {"TETHER_ARENA": v}
+                logs, out, calls = self.run_arena(**env)
+                self.assertEqual((logs, calls), ([], []))
+                self.assertNotIn("TETHER_ARENA_REPO", out)
+                self.assertFalse((self.tmp / "git").exists())
+
+
 class ForgejoCliShell(unittest.TestCase):
     """Sources entrypoint.sh and runs setup_forgejo_cli against a fake fj."""
 
