@@ -151,6 +151,10 @@
 #                             copies. No webhook secret: TETHER_TSF is unset (off, logged). No
 #                             classifier key: TETHER_TSF_CLASSIFIER_URL is unset too (logged), so
 #                             tetherd acts on no event. The other TETHER_TSF_* pass through.
+#   TETHER_ARENA, TETHER_ARENA_REPO  the multi-agent arena (tether docs/arena.md; unset: off).
+#                             The repo defaults to git/arena-scratch under $HOME and is created
+#                             with one empty commit if missing; `tetherd mcp` is registered with
+#                             claude as "tether". The other TETHER_ARENA_* pass through.
 #   AGENTBOX_BROWSER_MCP      0 skips registering the Playwright MCP server with claude (default 1).
 #   AGENTBOX_BROWSER_IGNORE_HTTPS_ERRORS  1: the MCP server and `agentbox-browser` accept
 #                             certificates from a private CA (Chromium doesn't read the system store).
@@ -472,6 +476,41 @@ tsf_secrets() {
   log "tetherd tsf on (classifier $classifier)"
 }
 
+# The arena (TETHER_ARENA, tether docs/arena.md). tetherd needs TETHER_ARENA_REPO, a
+# throwaway main checkout the factions' worktrees are cut from, relative to its files
+# root ($HOME). It defaults to git/arena-scratch on the home volume and is created on
+# first start with one empty commit on main. Factions play only through `tetherd mcp`,
+# so it is registered with Claude Code (user scope) as "tether". A repo that can't be
+# created turns the arena off (logged); tetherd still starts. Never fatal.
+arena_setup() {
+  [[ ${TETHER_ARENA:-} =~ ^(1|t|T|true|TRUE|True)$ ]] || return 0
+  export TETHER_ARENA_REPO=${TETHER_ARENA_REPO:-git/arena-scratch}
+  local dir=$TETHER_ARENA_REPO
+  [[ $dir == /* ]] || dir=${TETHER_FILES_ROOT:-$HOME}/$dir
+  if [[ ! -d $dir/.git ]]; then
+    if [[ -e $dir/.git ]]; then
+      log "tetherd arena off: $dir is a linked worktree, not a main checkout"
+      unset TETHER_ARENA TETHER_ARENA_REPO; return 0
+    fi
+    if mkdir -p "$dir" 2>/dev/null && git -C "$dir" init -q -b main 2>/dev/null \
+        && git -C "$dir" -c user.name=agentbox -c user.email=agentbox@localhost \
+             commit -q --allow-empty -m "arena scratch repository" 2>/dev/null; then
+      log "tetherd arena: created $dir"
+    else
+      log "tetherd arena off: could not create a git checkout at $dir"
+      unset TETHER_ARENA TETHER_ARENA_REPO; return 0
+    fi
+  fi
+  if command -v claude >/dev/null 2>&1; then
+    claude mcp remove --scope user tether >/dev/null 2>&1 || true
+    claude mcp add --scope user tether -- tetherd mcp >/dev/null 2>&1 \
+      || log "tetherd arena: WARNING could not register tetherd mcp with claude"
+  else
+    log "tetherd arena: claude not installed; tetherd mcp not registered"
+  fi
+  log "tetherd arena on (repo $TETHER_ARENA_REPO)"
+}
+
 start_tetherd() {
   local hmac vapid
   if ! hmac=$(private_copy "$AGENTBOX_HMAC_KEY_FILE" tether-hmac.key); then
@@ -481,6 +520,7 @@ start_tetherd() {
   federation_secrets
   multi_tenancy
   tsf_secrets
+  arena_setup
   # Web Push's VAPID key. The mounted secret is 0400/0440, so it gets a private copy.
   if vapid=$(private_copy "$AGENTBOX_VAPID_KEY_FILE" vapid.key); then
     export TETHER_WEBPUSH_KEY=$vapid
