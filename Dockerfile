@@ -57,6 +57,13 @@ ARG UV_SHA256=5acfd9177cfecf0bf87578f059728215ccc884388988f55f7a65041b57387d91
 # the line in the release's actionlint_1.7.12_checksums.txt.
 ARG ACTIONLINT_VERSION=1.7.12
 ARG ACTIONLINT_SHA256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+# kustomize and conftest, which homelab-gitops' `make test` runs (README §homelab-gitops tests).
+# Versions and sha256s are its tools.versions, so the pod matches its CI; each sha256 is of the
+# linux amd64 release tarball, as its scripts/tdd/install-tools.sh checks. Bump with that file.
+ARG KUSTOMIZE_VERSION=5.4.3
+ARG KUSTOMIZE_SHA256=3669470b454d865c8184d6bce78df05e977c9aea31c30df3c669317d43bcc7a7
+ARG CONFTEST_VERSION=0.56.0
+ARG CONFTEST_SHA256=620f41640d63bbde1646a108ce2816ba54c980466ceebb7e754dda2d508e8cd5
 # Temurin JDK 17, the JDK jarvis-voice's Android build uses (README §jarvis-voice tests; no
 # Android SDK). 17.0.21+9: 2026-10-22 (17.0.21.1+2 was under two weeks old at pinning time).
 # The sha256 is the release's .tar.gz.sha256.txt and the Adoptium API's checksum.
@@ -89,6 +96,12 @@ RUN curl -fsSLo go.tgz "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
  && curl -fsSLo actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
  && echo "${ACTIONLINT_SHA256}  actionlint.tgz" | sha256sum -c - \
  && tar -xzf actionlint.tgz -C /out/bin actionlint \
+ && curl -fsSLo kustomize.tgz "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv${KUSTOMIZE_VERSION}/kustomize_v${KUSTOMIZE_VERSION}_linux_amd64.tar.gz" \
+ && echo "${KUSTOMIZE_SHA256}  kustomize.tgz" | sha256sum -c - \
+ && tar -xzf kustomize.tgz -C /out/bin kustomize \
+ && curl -fsSLo conftest.tgz "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz" \
+ && echo "${CONFTEST_SHA256}  conftest.tgz" | sha256sum -c - \
+ && tar -xzf conftest.tgz -C /out/bin conftest \
  && chmod 0755 /out/bin/* \
  && rm -rf /dl/*
 # The JDK's tag is jdk-<version> and its file name uses _ for the +. lib/src.zip (the JDK's
@@ -343,6 +356,13 @@ COPY --from=toolchains /out/bin/ /usr/local/bin/
 COPY --from=toolchains /opt/jdk-17 /opt/jdk-17
 # Root-owned and read-only; `make deps` / `make tools` install from it offline.
 COPY --from=testenv /opt/homelab-test-env /opt/homelab-test-env
+# yamllint for homelab-gitops' `make lint`, at its requirements-dev.txt pin, in a venv of its
+# own (Debian's python3 refuses a system-wide pip install), from the wheelhouse just copied,
+# so the build needs no PyPI here either. Bump with that file (README §homelab-gitops tests).
+ARG YAMLLINT_VERSION=1.35.1
+RUN python3 -m venv /opt/yamllint \
+ && /opt/yamllint/bin/pip install --quiet --no-index --find-links /opt/homelab-test-env/wheelhouse "yamllint==${YAMLLINT_VERSION}" \
+ && ln -s /opt/yamllint/bin/yamllint /usr/local/bin/yamllint
 # jarvis-voice's baked uv state (README §jarvis-voice tests). uv's Python stays root-owned; its
 # cache must be writable, because uv takes a lock in it and adds entries even when every wheel
 # is already there, so it belongs to `agent` and its writes land in the container's own layer
@@ -359,6 +379,7 @@ RUN chromium --version \
  && tetherd version \
  && fj version \
  && kubectl version --client \
+ && kustomize version && conftest --version && yamllint --version \
  && netbird version \
  && bun --version \
  && ffmpeg -version >/dev/null && magick -version >/dev/null && gh --version >/dev/null && yt-dlp --version \

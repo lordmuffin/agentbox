@@ -1468,6 +1468,67 @@ class JarvisVoiceTools(unittest.TestCase):
         self.assertIn("ln -s /opt/agentbox/agentbox-pg.sh /usr/local/bin/agentbox-pg", self.final_runs)
 
 
+class HomelabGitopsTools(unittest.TestCase):
+    """README §homelab-gitops tests: kustomize, conftest and yamllint on PATH, at the
+    versions homelab-gitops pins (its tools.versions and requirements-dev.txt), so its
+    `make test` and `make lint` run in the pod without `make tools` / `make deps` first."""
+
+    # homelab-gitops tools.versions. The sha256s are of the linux amd64 release tarballs,
+    # which is what its scripts/tdd/install-tools.sh checks. Bump with that file.
+    PINS = {
+        "KUSTOMIZE": ("5.4.3", "3669470b454d865c8184d6bce78df05e977c9aea31c30df3c669317d43bcc7a7",
+                      "kustomize.tgz",
+                      "kubernetes-sigs/kustomize/releases/download/kustomize%2Fv${KUSTOMIZE_VERSION}/"
+                      "kustomize_v${KUSTOMIZE_VERSION}_linux_amd64.tar.gz"),
+        "CONFTEST": ("0.56.0", "620f41640d63bbde1646a108ce2816ba54c980466ceebb7e754dda2d508e8cd5",
+                     "conftest.tgz",
+                     "open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/"
+                     "conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz"),
+    }
+    # homelab-gitops requirements-dev.txt.
+    YAMLLINT_VERSION = "1.35.1"
+
+    def setUp(self):
+        self.text = DOCKERFILE.read_text()
+        self.final = final_stage()
+        self.final_runs = " ".join(a for i, a in self.final if i == "RUN")
+
+    def test_kustomize_and_conftest_match_homelab_gitops_pins(self):
+        for name, (version, sha, archive, url) in self.PINS.items():
+            self.assertIn(f"ARG {name}_VERSION={version}\n", self.text, name)
+            self.assertIn(f"ARG {name}_SHA256={sha}\n", self.text, name)
+            self.assertIn(url, self.text, name)
+
+    def test_kustomize_and_conftest_are_checked_by_sha256_before_unpacking(self):
+        runs = " ".join(a for i, a in stage("toolchains") if i == "RUN")
+        for name, (_, _, archive, _) in self.PINS.items():
+            check = f'echo "${{{name}_SHA256}}  {archive}" | sha256sum -c -'
+            self.assertIn(check, runs, name)
+            tool = name.lower()
+            unpack = f"tar -xzf {archive} -C /out/bin {tool}"
+            self.assertIn(unpack, runs, name)
+            self.assertLess(runs.index(check), runs.index(unpack), name)
+
+    def test_they_land_on_path_and_are_run_at_build(self):
+        self.assertIn("kustomize version", self.final_runs)
+        self.assertIn("conftest --version", self.final_runs)
+        self.assertIn("yamllint --version", self.final_runs)
+
+    def test_yamllint_is_pinned_and_installed_offline_from_the_baked_wheelhouse(self):
+        self.assertIn(f"ARG YAMLLINT_VERSION={self.YAMLLINT_VERSION}\n", self.text)
+        self.assertIn("python3 -m venv /opt/yamllint", self.final_runs)
+        self.assertRegex(self.final_runs, r"/opt/yamllint/bin/pip install [^&]*--no-index "
+                         r"--find-links /opt/homelab-test-env/wheelhouse "
+                         r'"yamllint==\$\{YAMLLINT_VERSION\}"')
+        self.assertIn("ln -s /opt/yamllint/bin/yamllint /usr/local/bin/yamllint", self.final_runs)
+        # The wheelhouse is copied in before the venv is made from it.
+        copy = next(n for n, (i, a) in enumerate(self.final)
+                    if i == "COPY" and "/opt/homelab-test-env /opt/homelab-test-env" in a)
+        venv = next(n for n, (i, a) in enumerate(self.final)
+                    if i == "RUN" and "python3 -m venv /opt/yamllint" in a)
+        self.assertLess(copy, venv)
+
+
 class PostgresImage(unittest.TestCase):
     """PostgreSQL 16 from PGDG: pinned key, no cluster and no private key in the image."""
 
