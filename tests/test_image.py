@@ -1159,7 +1159,24 @@ class WorkflowEfficiency(unittest.TestCase):
                             rf"(?<![\w/.-]){re.escape(word)}(?![\w-])",
                             f"{path.name}:{name} runs {word}",
                         )
-        self.assertEqual(sorted(seen), ["build.yml:move-lab", "release.yml:promote"])
+        self.assertEqual(
+            sorted(seen), ["build.yml:move-lab", "bump-tether.yml:release", "release.yml:promote"]
+        )
+
+    def test_tether_bump_cuts_the_release(self):
+        # The merged pin PR is a push to main that changes VERSION; the release job tags it.
+        # The tag must be pushed with the user token: a job-token push starts no workflow,
+        # so release.yml would never run.
+        path = next(p for p in FORGEJO_WORKFLOWS if p.name == "bump-tether.yml")
+        wf = yaml.safe_load(path.read_text())
+        self.assertEqual(wf[True]["push"], {"branches": ["main"], "paths": ["VERSION"]})
+        self.assertEqual(wf["jobs"]["bump"]["if"], "github.event_name != 'push'")
+        release = wf["jobs"]["release"]
+        self.assertEqual(release["if"], "github.event_name == 'push'")
+        self.assertEqual(release["steps"][0]["with"]["token"], "${{ secrets.BUMP_TOKEN }}")
+        script = release["steps"][1]["run"]
+        for needle in ("tether: pin ", "HEAD^ HEAD -- VERSION", 'refs/tags/$tag', "git push origin"):
+            self.assertIn(needle, script)
 
     def test_every_job_has_a_timeout(self):
         self.assertTrue(FORGEJO_WORKFLOWS)

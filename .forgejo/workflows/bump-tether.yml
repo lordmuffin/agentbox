@@ -10,8 +10,11 @@ name: Bump tether pin
 #      two-line change every "tether: pin vX (sha); release Y" commit makes),
 #   4. turns on auto-merge: Forgejo merges it when test.yml passes. The merge is a push to
 #      main, so build.yml builds the image and moves deploy/lab as for any other change.
-#
-# Tagging v<VERSION> to promote lab to live stays manual (release.yml).
+#   5. that same push to main starts the `release` job below, which tags the merge commit
+#      v<VERSION>. The tag starts release.yml, which waits for deploy/lab to reach the
+#      commit, retags lab's image and moves deploy/live. So a tether release reaches live
+#      with no hands. Only a merged "tether: pin" commit that raised VERSION is tagged;
+#      any other VERSION bump is still tagged by hand (deploy/README.md §Release flow).
 #
 # From tether's release workflow, after the release is published:
 #   curl -fsS -X POST -H "Authorization: token $AGENTBOX_BUMP_TOKEN" \
@@ -20,7 +23,8 @@ name: Bump tether pin
 #
 # Secrets (Actions secrets on agentbox):
 #   BUMP_TOKEN         write on agentbox: contents and pull requests. It must be a user token,
-#                      not the job token, so the PR runs test.yml and the merge runs build.yml.
+#                      not the job token, so the PR runs test.yml, the merge runs build.yml
+#                      and the tag push runs release.yml (a job-token push starts no workflow).
 #   SOURCE_READ_TOKEN  already set; read on lordmuffin/tether.
 # If main's branch protection asks for an approval, auto-merge waits for one: allow the
 # BUMP_TOKEN user to bypass it, or leave the PR for review.
@@ -32,17 +36,22 @@ on:
         required: false
   schedule:
     - cron: '17 */6 * * *'
+  push:
+    branches: [main]
+    paths: [VERSION]
 
 permissions:
   contents: read
 
+# One group per kind of run, so a push to main never replaces a queued bump or the reverse.
 concurrency:
-  group: bump-tether
+  group: bump-tether-${{ github.event_name }}
   cancel-in-progress: false
 
 jobs:
   bump:
     name: Open and auto-merge the pin PR
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -135,3 +144,42 @@ jobs:
           curl -fsS -X POST -H "Authorization: token $TOKEN" -H 'Content-Type: application/json' \
             -d '{"Do":"merge","merge_when_checks_succeed":true,"delete_branch_after_merge":true}' \
             "$API/repos/$REPO/pulls/$pr/merge" || echo "::warning::auto-merge not scheduled for PR #$pr; merge it by hand"
+
+  release:
+    name: Tag the merged pin as a release
+    # Starts on the push to main that merged the pin PR (paths: VERSION). Light lane: one
+    # fetch and one tag push. release.yml does the waiting and the promotion.
+    if: github.event_name == 'push'
+    runs-on: ${{ vars.LIGHT_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - name: Checkout the pushed commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          token: ${{ secrets.BUMP_TOKEN }}
+
+      - name: Tag v<VERSION> when this is a merged tether pin
+        run: |
+          set -euo pipefail
+          subject="$(git log -1 --format=%s)"
+          case "$subject" in
+            *"tether: pin "*) ;;
+            *) echo "Not a tether pin ('$subject'); a hand-made release is tagged by hand."; exit 0;;
+          esac
+          # HEAD^ is the first parent of the merge, i.e. main before the PR.
+          if git diff --quiet HEAD^ HEAD -- VERSION; then
+            echo "VERSION did not change in ${GITHUB_SHA::7}; nothing to release."; exit 0
+          fi
+          version="$(tr -d '[:space:]' < VERSION)"
+          tag="v$version"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::VERSION '$version' is not x.y.z"; exit 1; }
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "$tag already exists; not moving it."; exit 0
+          fi
+          git config user.name "agentbox-bump"
+          git config user.email "agentbox-bump@git.apj.dev"
+          git tag -a "$tag" -m "agentbox $version: $subject" "$GITHUB_SHA"
+          git push origin "refs/tags/$tag"
+          echo "Tagged $tag on ${GITHUB_SHA::7}; release.yml promotes it to live." | tee -a "$GITHUB_STEP_SUMMARY"
