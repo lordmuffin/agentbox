@@ -1,0 +1,131 @@
+name: Bump tether pin
+
+# Keeps the image on the newest tether release, with no hands. tether's release workflow
+# dispatches this one when it publishes a tag (see the dispatch call below); the daily cron
+# is the fallback if that call is ever missed.
+#
+#   1. resolves the newest tether release to its full commit SHA,
+#   2. if Dockerfile's TETHER_REF already is that SHA, stops,
+#   3. otherwise opens a PR that sets TETHER_REF and raises VERSION by one patch (the same
+#      two-line change every "tether: pin vX (sha); release Y" commit makes),
+#   4. turns on auto-merge: Forgejo merges it when test.yml passes. The merge is a push to
+#      main, so build.yml builds the image and moves deploy/lab as for any other change.
+#
+# Tagging v<VERSION> to promote lab to live stays manual (release.yml).
+#
+# From tether's release workflow, after the release is published:
+#   curl -fsS -X POST -H "Authorization: token $AGENTBOX_BUMP_TOKEN" \
+#     -H 'Content-Type: application/json' -d '{"ref":"main","inputs":{"tag":"'"$TAG"'"}}' \
+#     https://git.apj.dev/api/v1/repos/lordmuffin/agentbox/actions/workflows/bump-tether.yml/dispatches
+#
+# Secrets (Actions secrets on agentbox):
+#   BUMP_TOKEN         write on agentbox: contents and pull requests. It must be a user token,
+#                      not the job token, so the PR runs test.yml and the merge runs build.yml.
+#   SOURCE_READ_TOKEN  already set; read on lordmuffin/tether.
+# If main's branch protection asks for an approval, auto-merge waits for one: allow the
+# BUMP_TOKEN user to bypass it, or leave the PR for review.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "tether release tag, e.g. v1.2.5 (empty: the latest release)"
+        required: false
+  schedule:
+    - cron: '17 */6 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bump-tether
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    name: Open and auto-merge the pin PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      API: https://git.apj.dev/api/v1
+      REPO: lordmuffin/agentbox
+      TETHER: lordmuffin/tether
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          token: ${{ secrets.BUMP_TOKEN }}
+
+      - name: Resolve the tether release
+        id: rel
+        env:
+          READ: ${{ secrets.SOURCE_READ_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ]; then
+            tag="$(curl -fsS -H "Authorization: token $READ" "$API/repos/$TETHER/releases/latest" | jq -r .tag_name)"
+          fi
+          case "$tag" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::unexpected tag '$tag'"; exit 1;; esac
+          # the commit the tag points at (a lightweight or annotated tag both resolve here)
+          sha="$(curl -fsS -H "Authorization: token $READ" "$API/repos/$TETHER/commits/$tag" | jq -r .sha)"
+          case "$sha" in *[!0-9a-f]*|"") echo "::error::bad sha '$sha'"; exit 1;; esac
+          [ "${#sha}" -eq 40 ] || { echo "::error::sha is not 40 chars: '$sha'"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Skip when already pinned
+        id: need
+        run: |
+          set -euo pipefail
+          if grep -q "^ARG TETHER_REF=${{ steps.rel.outputs.sha }}\$" Dockerfile; then
+            echo "Already on ${{ steps.rel.outputs.tag }}"; echo "bump=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "bump=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Skip when a bump PR is already open
+        if: steps.need.outputs.bump == 'yes'
+        id: open
+        env:
+          TOKEN: ${{ secrets.BUMP_TOKEN }}
+        run: |
+          set -euo pipefail
+          n="$(curl -fsS -H "Authorization: token $TOKEN" "$API/repos/$REPO/pulls?state=open&limit=50" \
+            | jq -r --arg b "chore/tether-${{ steps.rel.outputs.tag }}" '[.[] | select(.head.ref == $b)] | length')"
+          echo "open=$n" >> "$GITHUB_OUTPUT"
+
+      - name: Edit the pin and the version
+        if: steps.need.outputs.bump == 'yes' && steps.open.outputs.open == '0'
+        run: |
+          set -euo pipefail
+          sed -i "s/^ARG TETHER_REF=.*/ARG TETHER_REF=${{ steps.rel.outputs.sha }}/" Dockerfile
+          IFS=. read -r maj min pat < VERSION
+          echo "$maj.$min.$((pat + 1))" > VERSION
+          git diff --stat
+
+      - name: Push the branch and open the PR
+        if: steps.need.outputs.bump == 'yes' && steps.open.outputs.open == '0'
+        env:
+          TOKEN: ${{ secrets.BUMP_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.rel.outputs.tag }}"; sha="${{ steps.rel.outputs.sha }}"
+          branch="chore/tether-$tag"
+          title="tether: pin $tag (${sha::10}); release $(cat VERSION)"
+          git config user.name "agentbox-bump"
+          git config user.email "agentbox-bump@git.apj.dev"
+          git checkout -b "$branch"
+          git commit -qam "$title"
+          git push -f origin "$branch"
+          pr="$(jq -n --arg t "$title" --arg h "$branch" \
+                  --arg b "Automatic pin of tether $tag ($sha). Merges when the tests pass; build.yml then builds the lab image." \
+                  '{title:$t, head:$h, base:"main", body:$b}' \
+            | curl -fsS -X POST -H "Authorization: token $TOKEN" -H 'Content-Type: application/json' \
+                -d @- "$API/repos/$REPO/pulls" | jq -r .number)"
+          echo "Opened PR #$pr"
+          # Merge when the checks pass. If the checks already passed the call merges at once.
+          curl -fsS -X POST -H "Authorization: token $TOKEN" -H 'Content-Type: application/json' \
+            -d '{"Do":"merge","merge_when_checks_succeed":true,"delete_branch_after_merge":true}' \
+            "$API/repos/$REPO/pulls/$pr/merge" || echo "::warning::auto-merge not scheduled for PR #$pr; merge it by hand"
