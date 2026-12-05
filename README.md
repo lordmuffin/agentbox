@@ -319,6 +319,50 @@ from the worktrees under `~/git/wt`, set in `~/.config/LIFEOS/USER/CONDUIT/confi
 setup needs its packages installed with `bun install --ignore-scripts` in that directory
 first.
 
+## Forgejo MCP
+
+The image carries [forgejo-mcp](https://github.com/raohwork/forgejo-mcp) (0.0.7, sha256-checked
+in the `Dockerfile`), so agents get git.apj.dev as tools: issues, labels, milestones, comments,
+pull requests and Actions runs (read), wiki pages and releases. It runs over stdio, one process
+per Claude session, so there is no Deployment, Service or NetworkPolicy to add.
+
+- **Token.** A dedicated Forgejo token, mounted at
+  `/run/secrets/agentbox/forgejo-mcp-token/token` (`AGENTBOX_FORGEJO_MCP_TOKEN_FILE`), apart from
+  `agentbox-forgejo-token` (fj's and herd's) so its scopes stay what this needs: `read:repository`
+  and `read:user` for the reads, `write:issue` for issues, labels, milestones and comments.
+  `forgejo-mcp-agentbox` (the command Claude runs) reads the file and hands the token to the
+  server in its environment only: never in argv, `~/.claude.json` or a log line. The server asks
+  Forgejo for its version at startup, so a bad token or an unreachable server makes it exit.
+- **Registration.** At start, with a usable token, the entrypoint registers a user-scope `forgejo`
+  server with Claude (`claude mcp`, in `~/.claude.json` on the PVC), so tools read
+  `mcp__forgejo__<tool>`. Without a token it removes its own registration and logs
+  `forgejo-mcp: no token, not registered`, so agents never see a server that can't start.
+  `AGENTBOX_FORGEJO_URL` (default `https://git.apj.dev`) picks the Forgejo.
+- **What asks.** The read tools in `forgejo-mcp-read-tools.txt` (the server's own `readOnlyHint`
+  tools) are added to `~/.claude/settings.json` `permissions.allow`, one exact name each, so they
+  never prompt. Every other tool, writes included, goes through Claude's permission hook, so it
+  asks on the phone through tether. The entrypoint keeps every other key and entry in that file,
+  drops a stale or hand-added `mcp__forgejo__` entry that isn't on the list (a wildcard would
+  allow writes), and leaves a `settings.json` it can't parse alone.
+- **Off.** `AGENTBOX_FORGEJO_MCP=off` skips all of it.
+- **Bumping forgejo-mcp.** Change `FORGEJO_MCP_VERSION` and `FORGEJO_MCP_SHA256` in the
+  `Dockerfile` (the sha256 is of the downloaded `forgejo-mcp.linux.amd64`; its `.sha1` companion
+  is a sha1, useful only as a cross-check), run `tests/capture_forgejo_mcp_tools.sh` to redo
+  `tests/fixtures/forgejo-mcp-tools.json` and `forgejo-mcp-read-tools.txt`, and read the read-list
+  diff by hand before committing: a tool that gained a write must not be on it. The capture runs
+  the server against codeberg.org, because git.apj.dev requires sign-in. Bump `VERSION`.
+
+Still to do in homelab-gitops after this image is built and released (same order as
+[Bumping](#bumping): the image first, the pin last):
+
+- [ ] 1Password item `agentbox-forgejo-mcp-token`: a Forgejo token for the agent's user, scoped
+  `read:repository`, `read:user`, `write:issue`.
+- [ ] A `OnePasswordItem` for it in `apps/services/agentbox/onepassworditems.yaml`.
+- [ ] A volume and mount at `/run/secrets/agentbox/forgejo-mcp-token` in `statefulset.yaml`.
+- [ ] The StatefulSet's image tag bump to the release that has forgejo-mcp, once that image exists.
+
+Until the mount exists the image runs as before: the step logs and skips.
+
 ## Bumping
 
 1. Change the pin and its sha256 in the `Dockerfile`, or change the scripts. The pull request
@@ -344,7 +388,8 @@ step of `build.yml` (see [CI](#ci)).
 `tests/test_resume_shell.py` the entrypoint's resume step against a fake herdr (the cap
 and the herd tabs; needs `jq`), `tests/test_prune_sessions.py` which restored agent
 bindings survive a prune, `tests/test_agentbox_pg.py` `agentbox-pg` against a fake `initdb`
-and `pg_ctl`, and
+and `pg_ctl`, `tests/test_wrapper.py` the `forgejo-mcp-agentbox` wrapper and
+`tests/test_forgejo_mcp.py` the entrypoint's Forgejo MCP step (see [Forgejo MCP](#forgejo-mcp)), and
 `tests/test_image.py` holds the Dockerfile, entrypoint and workflows to their rules, and
 `tests/deploy/` the Kubernetes manifests (with `HOMELAB_GITOPS=<checkout>` and `kustomize`
 for the checks that read platform files or render; see [deploy/README.md](deploy/README.md)).
