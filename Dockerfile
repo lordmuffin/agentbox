@@ -411,6 +411,8 @@ COPY --chmod=0755 netbird-join.sh socks5-connect.py /opt/agentbox/
 COPY --chmod=0755 lifeos-services.sh lifeos /opt/agentbox/
 # `agentbox-pg`, the throwaway PostgreSQL 16 for test suites (README §PostgreSQL for tests).
 COPY --chmod=0755 agentbox-pg.sh /opt/agentbox/
+# `forgejo-mcp-agentbox`, the command Claude Code runs as the forgejo MCP server (README §Forgejo MCP).
+COPY --chmod=0755 forgejo-mcp-agentbox.sh /opt/agentbox/
 # Root-owned and read-only for `agent`, so an agent can't loosen it. COPY --chmod also
 # gives the directory it creates 0644, which nobody can enter (sshd then can't read
 # the file, and the kubelet can't mount the authorized key under it), hence the chmod.
@@ -420,6 +422,7 @@ RUN chmod 0755 /etc/agentbox \
  && ln -s /opt/agentbox/fj-reauth.sh /usr/local/bin/fj-reauth \
  && ln -s /opt/agentbox/lifeos /usr/local/bin/lifeos \
  && ln -s /opt/agentbox/agentbox-pg.sh /usr/local/bin/agentbox-pg \
+ && ln -s /opt/agentbox/forgejo-mcp-agentbox.sh /usr/local/bin/forgejo-mcp-agentbox \
  && ln -s /opt/agentbox/browser /usr/local/lib/node_modules/agentbox-browser \
  && ln -s /opt/agentbox/browser/cli.cjs /usr/local/bin/agentbox-browser \
  && groupadd -g 1000 agent \

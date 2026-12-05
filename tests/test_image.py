@@ -592,6 +592,12 @@ class ForgejoMcpImage(unittest.TestCase):
         self.assertEqual(fixture["version"], re.search(
             r"ARG FORGEJO_MCP_VERSION=(\S+)", DOCKERFILE.read_text()).group(1))
 
+    def test_wrapper_is_copied_executable_and_linked_into_the_path(self):
+        text = DOCKERFILE.read_text()
+        self.assertIn("COPY --chmod=0755 forgejo-mcp-agentbox.sh /opt/agentbox/", text)
+        self.assertIn(
+            "ln -s /opt/agentbox/forgejo-mcp-agentbox.sh /usr/local/bin/forgejo-mcp-agentbox", text)
+
     def test_capture_script_ships_executable(self):
         script = ROOT / "tests" / "capture_forgejo_mcp_tools.sh"
         self.assertTrue(script.stat().st_mode & stat.S_IXUSR)
