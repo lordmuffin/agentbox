@@ -413,6 +413,8 @@ COPY --chmod=0755 lifeos-services.sh lifeos /opt/agentbox/
 COPY --chmod=0755 agentbox-pg.sh /opt/agentbox/
 # `forgejo-mcp-agentbox`, the command Claude Code runs as the forgejo MCP server (README §Forgejo MCP).
 COPY --chmod=0755 forgejo-mcp-agentbox.sh /opt/agentbox/
+# The read tools the entrypoint allows in Claude's settings; generated from the tools fixture.
+COPY --chmod=0644 forgejo-mcp-read-tools.txt /opt/agentbox/
 # Root-owned and read-only for `agent`, so an agent can't loosen it. COPY --chmod also
 # gives the directory it creates 0644, which nobody can enter (sshd then can't read
 # the file, and the kubelet can't mount the authorized key under it), hence the chmod.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Regenerates tests/fixtures/forgejo-mcp-tools.json from a real `tools/list` over stdio.
 # Run it after bumping FORGEJO_MCP_VERSION/FORGEJO_MCP_SHA256 in the Dockerfile, then commit
-# the fixture. Needs curl, sha256sum and python3.
+# the fixture and forgejo-mcp-read-tools.txt. Needs curl, sha256sum, python3 and jq.
 #
 # It downloads the Dockerfile's pinned binary, checks the sha256, and sends `initialize`,
 # `notifications/initialized` and `tools/list` to `forgejo-mcp stdio`. v0.0.7 asks the server
@@ -78,3 +78,10 @@ with open(out, "w") as f:
     f.write("\n")
 print("wrote %d tools to %s" % (len(rows), out))
 PY
+
+# The read list the image ships (README §Forgejo MCP): tools the server marks read-only, or,
+# if it sets no hints at all, names starting list_, get_ or search_. Review its diff by hand.
+jq -r '.tools | if any(.readOnlyHint != null) then map(select(.readOnlyHint == true))
+       else map(select(.name | test("^(list|get|search)_"))) end | .[].name' "$out" \
+  | sort >"$root/forgejo-mcp-read-tools.txt"
+echo "wrote $(wc -l <"$root/forgejo-mcp-read-tools.txt") read tools to $root/forgejo-mcp-read-tools.txt"
