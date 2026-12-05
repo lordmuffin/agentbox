@@ -4,16 +4,18 @@
 # the fixture. Needs curl, sha256sum and python3.
 #
 # It downloads the Dockerfile's pinned binary, checks the sha256, and sends `initialize`,
-# `notifications/initialized` and `tools/list` to `forgejo-mcp stdio` with a dummy server URL
-# and token (nothing is called, so no server is reached). If a future version needs a live
-# server to answer tools/list, set SERVER=https://git.apj.dev and leave the token dummy/empty.
+# `notifications/initialized` and `tools/list` to `forgejo-mcp stdio`. v0.0.7 asks the server
+# for /api/v1/version at startup, so it needs a reachable Forgejo that allows anonymous reads
+# and a non-empty token (a single space; the server never checks it). git.apj.dev requires
+# sign-in, so the default is https://codeberg.org. Nothing is called beyond that one request;
+# the tool list is static. Override with SERVER=... if codeberg is unreachable.
 #
 # Usage: tests/capture_forgejo_mcp_tools.sh [BINARY]   (BINARY skips the download)
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 out=$root/tests/fixtures/forgejo-mcp-tools.json
-server=${SERVER:-https://forgejo.invalid}
+server=${SERVER:-https://codeberg.org}
 
 arg() { sed -n "s/^ARG $1=//p" "$root/Dockerfile"; }
 version=$(arg FORGEJO_MCP_VERSION)
@@ -33,7 +35,7 @@ python3 -I - "$bin" "$server" "$version" "$out" <<'PY'
 import json, os, subprocess, sys
 
 binary, server, version, out = sys.argv[1:]
-env = dict(os.environ, FORGEJOMCP_SERVER=server, FORGEJOMCP_TOKEN="dummy")
+env = dict(os.environ, FORGEJOMCP_SERVER=server, FORGEJOMCP_TOKEN=" ")
 proc = subprocess.Popen([binary, "stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                         stderr=subprocess.DEVNULL, env=env, text=True)
 
