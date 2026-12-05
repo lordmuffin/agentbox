@@ -14,6 +14,7 @@ Ported from homelab-gitops tests/tdd/test_agentbox.py when the image moved here.
   v<VERSION> (never overwriting one) and moves deploy/live (deploy/README.md).
 """
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -555,6 +556,51 @@ esac
 
 # --- NetBird join to prod-k3s (README §NetBird) -----------------------------------------
 NETBIRD_JOIN = ROOT / "netbird-join.sh"
+
+
+class ForgejoMcpImage(unittest.TestCase):
+    def test_pinned_by_version_and_sha256_args(self):
+        text = DOCKERFILE.read_text()
+        self.assertRegex(text, r"ARG FORGEJO_MCP_VERSION=\d+\.\d+\.\d+\n")
+        self.assertRegex(text, r"ARG FORGEJO_MCP_SHA256=[0-9a-f]{64}\n")
+
+    def test_url_uses_the_version_arg_and_the_sha256_is_checked_first(self):
+        text = DOCKERFILE.read_text()
+        self.assertIn(
+            "raohwork/forgejo-mcp/releases/download/v${FORGEJO_MCP_VERSION}/forgejo-mcp.linux.amd64",
+            text)
+        fetch = text.index('curl -fsSLo /out/bin/forgejo-mcp ')
+        check = text.index('echo "${FORGEJO_MCP_SHA256}  /out/bin/forgejo-mcp" | sha256sum -c -')
+        self.assertLess(fetch, check)
+        # ...and before anything else runs it: the toolchains chmod comes after, the smoke run later still.
+        self.assertLess(check, text.index("chmod 0755 /out/bin/*"))
+
+    def test_final_stage_smoke_runs_it(self):
+        text = DOCKERFILE.read_text()
+        self.assertIn("&& forgejo-mcp --help >/dev/null", text)
+        self.assertGreater(text.index("forgejo-mcp --help"), text.rindex("\nFROM "))
+
+    def test_header_comment_lists_it_among_the_pins(self):
+        header = DOCKERFILE.read_text().split("\nFROM ")[0]
+        self.assertIn("forgejo-mcp", header)
+
+    def test_tools_fixture_parses_and_lists_a_tool(self):
+        fixture = json.loads((ROOT / "tests" / "fixtures" / "forgejo-mcp-tools.json").read_text())
+        names = [t["name"] for t in fixture["tools"]]
+        self.assertTrue(names)
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(fixture["version"], re.search(
+            r"ARG FORGEJO_MCP_VERSION=(\S+)", DOCKERFILE.read_text()).group(1))
+
+    def test_wrapper_is_copied_executable_and_linked_into_the_path(self):
+        text = DOCKERFILE.read_text()
+        self.assertIn("COPY --chmod=0755 forgejo-mcp-agentbox.sh /opt/agentbox/", text)
+        self.assertIn(
+            "ln -s /opt/agentbox/forgejo-mcp-agentbox.sh /usr/local/bin/forgejo-mcp-agentbox", text)
+
+    def test_capture_script_ships_executable(self):
+        script = ROOT / "tests" / "capture_forgejo_mcp_tools.sh"
+        self.assertTrue(script.stat().st_mode & stat.S_IXUSR)
 
 
 class NetbirdImage(unittest.TestCase):

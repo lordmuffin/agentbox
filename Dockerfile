@@ -5,7 +5,8 @@
 #   buildctl build --frontend dockerfile.v0 --local context=. --local dockerfile=. \
 #     --secret id=forgejo_read_token,src=<file> ...
 #
-# Pins (homelab-gitops docs/agentbox.md §Decisions). How to bump one, and what else moves
+# Pins (homelab-gitops docs/agentbox.md §Decisions): Go, herdr, fj, forgejo-mcp, kubectl, ... as
+# version + sha256 ARGs in the toolchains stage. How to bump one, and what else moves
 # with it (VERSION, the StatefulSet's image tag in homelab-gitops): README §Bumping.
 #
 # /home/agent is the PVC, so nothing the image provides lives there: tools go in
@@ -35,6 +36,12 @@ ARG HERDR_VERSION=0.9.5
 ARG HERDR_SHA256=14d9e8bc8b4a9e0118d77c32266f76d461f09b40342eb23752960bd89f59929d
 ARG FJ_VERSION=0.7.0
 ARG FJ_SHA256=6803c12eed17bfadb40ba95da2a6ab58f9b4a7dc10eabfe3512fce7e2fe6216f
+# forgejo-mcp, the Forgejo MCP server Claude Code runs over stdio (README §forgejo-mcp). 0.0.7:
+# 2025-10-28. The release ships a bare binary and a .sha1 companion (a sha1, not a sha256), so
+# the sha256 is of the downloaded asset, taken after its sha1 matched the companion. A bump
+# also redoes tests/fixtures/forgejo-mcp-tools.json (tests/capture_forgejo_mcp_tools.sh).
+ARG FORGEJO_MCP_VERSION=0.0.7
+ARG FORGEJO_MCP_SHA256=4ff3f2a7deee8a986cf134317dcf9eef8dee28c8dc9d46ccf7f36d5597b832d1
 # The k3s2 server version.
 ARG KUBECTL_VERSION=1.36.2
 ARG KUBECTL_SHA256=1e9045ec32bea85da43de85f0065358529ea7c7a152eca78154fba5b58c27d82
@@ -82,6 +89,8 @@ RUN curl -fsSLo go.tgz "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
  && curl -fsSLo fj.tgz "https://codeberg.org/forgejo-contrib/forgejo-cli/releases/download/v${FJ_VERSION}/forgejo-cli-x86_64-linux.tar.gz" \
  && echo "${FJ_SHA256}  fj.tgz" | sha256sum -c - \
  && tar -xzf fj.tgz -C /out/bin fj \
+ && curl -fsSLo /out/bin/forgejo-mcp "https://github.com/raohwork/forgejo-mcp/releases/download/v${FORGEJO_MCP_VERSION}/forgejo-mcp.linux.amd64" \
+ && echo "${FORGEJO_MCP_SHA256}  /out/bin/forgejo-mcp" | sha256sum -c - \
  && curl -fsSLo /out/bin/kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
  && echo "${KUBECTL_SHA256}  /out/bin/kubectl" | sha256sum -c - \
  && curl -fsSLo netbird.tgz "https://github.com/netbirdio/netbird/releases/download/v${NETBIRD_VERSION}/netbird_${NETBIRD_VERSION}_linux_amd64.tar.gz" \
@@ -378,6 +387,7 @@ RUN chromium --version \
  && herd -h >/dev/null \
  && tetherd version \
  && fj version \
+ && forgejo-mcp --help >/dev/null \
  && kubectl version --client \
  && kustomize version && conftest --version && yamllint --version \
  && netbird version \
@@ -401,6 +411,10 @@ COPY --chmod=0755 netbird-join.sh socks5-connect.py /opt/agentbox/
 COPY --chmod=0755 lifeos-services.sh lifeos /opt/agentbox/
 # `agentbox-pg`, the throwaway PostgreSQL 16 for test suites (README §PostgreSQL for tests).
 COPY --chmod=0755 agentbox-pg.sh /opt/agentbox/
+# `forgejo-mcp-agentbox`, the command Claude Code runs as the forgejo MCP server (README §Forgejo MCP).
+COPY --chmod=0755 forgejo-mcp-agentbox.sh /opt/agentbox/
+# The read tools the entrypoint allows in Claude's settings; generated from the tools fixture.
+COPY --chmod=0644 forgejo-mcp-read-tools.txt /opt/agentbox/
 # Root-owned and read-only for `agent`, so an agent can't loosen it. COPY --chmod also
 # gives the directory it creates 0644, which nobody can enter (sshd then can't read
 # the file, and the kubelet can't mount the authorized key under it), hence the chmod.
@@ -410,6 +424,7 @@ RUN chmod 0755 /etc/agentbox \
  && ln -s /opt/agentbox/fj-reauth.sh /usr/local/bin/fj-reauth \
  && ln -s /opt/agentbox/lifeos /usr/local/bin/lifeos \
  && ln -s /opt/agentbox/agentbox-pg.sh /usr/local/bin/agentbox-pg \
+ && ln -s /opt/agentbox/forgejo-mcp-agentbox.sh /usr/local/bin/forgejo-mcp-agentbox \
  && ln -s /opt/agentbox/browser /usr/local/lib/node_modules/agentbox-browser \
  && ln -s /opt/agentbox/browser/cli.cjs /usr/local/bin/agentbox-browser \
  && groupadd -g 1000 agent \

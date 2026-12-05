@@ -1,0 +1,197 @@
+{
+  "version": "0.0.7",
+  "tools": [
+    {
+      "name": "add_issue_blocking",
+      "readOnlyHint": null
+    },
+    {
+      "name": "add_issue_dependency",
+      "readOnlyHint": null
+    },
+    {
+      "name": "add_issue_labels",
+      "readOnlyHint": null
+    },
+    {
+      "name": "create_issue",
+      "readOnlyHint": null
+    },
+    {
+      "name": "create_issue_comment",
+      "readOnlyHint": null
+    },
+    {
+      "name": "create_label",
+      "readOnlyHint": null
+    },
+    {
+      "name": "create_milestone",
+      "readOnlyHint": null
+    },
+    {
+      "name": "create_pull_request",
+      "readOnlyHint": null
+    },
+    {
+      "name": "create_release",
+      "readOnlyHint": null
+    },
+    {
+      "name": "create_wiki_page",
+      "readOnlyHint": null
+    },
+    {
+      "name": "delete_issue_attachment",
+      "readOnlyHint": null
+    },
+    {
+      "name": "delete_issue_comment",
+      "readOnlyHint": null
+    },
+    {
+      "name": "delete_label",
+      "readOnlyHint": null
+    },
+    {
+      "name": "delete_milestone",
+      "readOnlyHint": null
+    },
+    {
+      "name": "delete_release",
+      "readOnlyHint": null
+    },
+    {
+      "name": "delete_release_attachment",
+      "readOnlyHint": null
+    },
+    {
+      "name": "delete_wiki_page",
+      "readOnlyHint": null
+    },
+    {
+      "name": "edit_issue",
+      "readOnlyHint": null
+    },
+    {
+      "name": "edit_issue_attachment",
+      "readOnlyHint": null
+    },
+    {
+      "name": "edit_issue_comment",
+      "readOnlyHint": null
+    },
+    {
+      "name": "edit_label",
+      "readOnlyHint": null
+    },
+    {
+      "name": "edit_milestone",
+      "readOnlyHint": null
+    },
+    {
+      "name": "edit_release",
+      "readOnlyHint": null
+    },
+    {
+      "name": "edit_release_attachment",
+      "readOnlyHint": null
+    },
+    {
+      "name": "edit_wiki_page",
+      "readOnlyHint": null
+    },
+    {
+      "name": "get_issue",
+      "readOnlyHint": true
+    },
+    {
+      "name": "get_pull_request",
+      "readOnlyHint": true
+    },
+    {
+      "name": "get_repository",
+      "readOnlyHint": true
+    },
+    {
+      "name": "get_wiki_page",
+      "readOnlyHint": true
+    },
+    {
+      "name": "list_action_tasks",
+      "readOnlyHint": true
+    },
+    {
+      "name": "list_issue_attachments",
+      "readOnlyHint": true
+    },
+    {
+      "name": "list_issue_blocking",
+      "readOnlyHint": true
+    },
+    {
+      "name": "list_issue_comments",
+      "readOnlyHint": true
+    },
+    {
+      "name": "list_issue_dependencies",
+      "readOnlyHint": true
+    },
+    {
+      "name": "list_my_repositories",
+      "readOnlyHint": true
+    },
+    {
+      "name": "list_org_repositories",
+      "readOnlyHint": true
+    },
+    {
+      "name": "list_pull_requests",
+      "readOnlyHint": true
+    },
+    {
+      "name": "list_release_attachments",
+      "readOnlyHint": true
+    },
+    {
+      "name": "list_releases",
+      "readOnlyHint": true
+    },
+    {
+      "name": "list_repo_issues",
+      "readOnlyHint": true
+    },
+    {
+      "name": "list_repo_labels",
+      "readOnlyHint": true
+    },
+    {
+      "name": "list_repo_milestones",
+      "readOnlyHint": true
+    },
+    {
+      "name": "list_wiki_pages",
+      "readOnlyHint": true
+    },
+    {
+      "name": "remove_issue_blocking",
+      "readOnlyHint": null
+    },
+    {
+      "name": "remove_issue_dependency",
+      "readOnlyHint": null
+    },
+    {
+      "name": "remove_issue_label",
+      "readOnlyHint": null
+    },
+    {
+      "name": "replace_issue_labels",
+      "readOnlyHint": null
+    },
+    {
+      "name": "search_repositories",
+      "readOnlyHint": true
+    }
+  ]
+}

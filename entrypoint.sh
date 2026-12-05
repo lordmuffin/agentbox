@@ -26,6 +26,10 @@
 #      the overlay in userspace (netstack) mode, in the background, so agents can reach
 #      the Hetzner prod-k3s cluster through a SOCKS5 proxy on 127.0.0.1:1080 (README
 #      §NetBird). Needs no root and no capability. A failed join is logged and ignored.
+#   2a'''. Forgejo MCP (README §Forgejo MCP), after tetherd and before plans resume: registers
+#      the `forgejo` MCP server with claude and allows its read tools in settings.json when the
+#      token is mounted; off with AGENTBOX_FORGEJO_MCP=off. Every line is "agentbox: forgejo-mcp".
+#      Never stops the harness.
 #   2b. sshd, for the PC's herdr (`herdr machine add agentbox`, docs/agentbox.md
 #      §herdr machine): as this user, on 127.0.0.1:2222 only, with
 #      /etc/agentbox/sshd_config. Its ed25519 host key is generated once on the
@@ -103,6 +107,18 @@
 #                             argv or the log). Absent or empty: fj is untouched and one line is
 #                             logged. The token is not checked against the API here.
 #   AGENTBOX_FORGEJO_HOST     the instance fj logs in to (git.apj.dev)
+#   AGENTBOX_FORGEJO_MCP      off: no Forgejo MCP server is registered or allowed (default on).
+#   AGENTBOX_FORGEJO_URL      the Forgejo the MCP server talks to (https://git.apj.dev); read by the
+#                             forgejo-mcp-agentbox wrapper, not by this script.
+#   AGENTBOX_FORGEJO_MCP_TOKEN_FILE  the MCP server's own token (/run/secrets/agentbox/forgejo-mcp-token/
+#                             token, scopes read:repository, read:user, write:issue). Usable (readable,
+#                             non-blank): `forgejo` is registered with claude at user scope, command
+#                             /usr/local/bin/forgejo-mcp-agentbox, and the read tools in
+#                             /opt/agentbox/forgejo-mcp-read-tools.txt are added to
+#                             ~/.claude/settings.json permissions.allow as mcp__forgejo__<tool> (other
+#                             keys and entries are kept; stale mcp__forgejo__ entries are dropped; a
+#                             settings.json that does not parse is left alone). Otherwise a
+#                             registration this script made is removed. Never logs the token.
 #   NB_SETUP_KEY_FILE         NetBird setup key (/run/secrets/agentbox/netbird/setup-key, the Secret
 #                             agentbox-netbird-setup-key from 1Password). NB_SETUP_KEY holds it
 #                             inline instead; this script drops it from its own environment at the
@@ -179,6 +195,10 @@ AGENTBOX_GIT_SSH_KEY_FILE=${AGENTBOX_GIT_SSH_KEY_FILE:-/run/secrets/agentbox/git
 AGENTBOX_GIT_SSH_KNOWN_HOSTS_FILE=${AGENTBOX_GIT_SSH_KNOWN_HOSTS_FILE:-/run/secrets/agentbox/git-ssh-known-hosts/known_hosts}
 AGENTBOX_FORGEJO_TOKEN_FILE=${AGENTBOX_FORGEJO_TOKEN_FILE:-/run/secrets/agentbox/forgejo-token/token}
 AGENTBOX_FORGEJO_HOST=${AGENTBOX_FORGEJO_HOST:-git.apj.dev}
+AGENTBOX_FORGEJO_MCP=${AGENTBOX_FORGEJO_MCP:-on}
+AGENTBOX_FORGEJO_MCP_TOKEN_FILE=${AGENTBOX_FORGEJO_MCP_TOKEN_FILE:-/run/secrets/agentbox/forgejo-mcp-token/token}
+AGENTBOX_FORGEJO_MCP_COMMAND=${AGENTBOX_FORGEJO_MCP_COMMAND:-/usr/local/bin/forgejo-mcp-agentbox}
+AGENTBOX_FORGEJO_MCP_READ_TOOLS=${AGENTBOX_FORGEJO_MCP_READ_TOOLS:-$AGENTBOX_LIB/forgejo-mcp-read-tools.txt}
 AGENTBOX_SSHD_CONFIG=${AGENTBOX_SSHD_CONFIG:-/etc/agentbox/sshd_config}
 AGENTBOX_SSHD_DIR=${AGENTBOX_SSHD_DIR:-$HOME/.config/agentbox/sshd}
 AGENTBOX_SSH_AUTHORIZED_KEYS=${AGENTBOX_SSH_AUTHORIZED_KEYS:-/etc/agentbox/ssh/authorized_keys}
@@ -327,6 +347,85 @@ setup_browser_mcp() {
     log "browser: playwright MCP registered for claude"
   else
     log "browser: WARNING could not register the playwright MCP server"
+  fi
+}
+
+# --- 1d'. forgejo-mcp -----------------------------------------------------------------
+# Registers the Forgejo MCP server with Claude Code (user scope, in ~/.claude.json on the PVC)
+# when the token file is usable, and allows its read tools in ~/.claude/settings.json (README
+# §Forgejo MCP). Writes are left to Claude's permission hook, so they ask on the phone. Never
+# fatal, never logs the token. The wrapper (forgejo-mcp-agentbox) reads the token itself.
+forgejo_mcp_token_usable() {  # same test as the wrapper: a readable file, non-blank once trimmed
+  local file=$AGENTBOX_FORGEJO_MCP_TOKEN_FILE token=""
+  [[ -f $file && -r $file ]] && token=$(<"$file") || token=""
+  [[ -n $(trim "$token") ]]
+}
+
+forgejo_mcp_registered() {  # a user-scope stdio `forgejo` whose command is the wrapper, with no args
+  local out
+  out=$(claude mcp get forgejo 2>/dev/null) || return 1
+  grep -q '^  Scope: User config' <<<"$out" \
+    && grep -q '^  Type: stdio$' <<<"$out" \
+    && grep -qx "  Command: $AGENTBOX_FORGEJO_MCP_COMMAND" <<<"$out" \
+    && ! grep -q '^  Args: *[^ ]' <<<"$out"
+}
+
+forgejo_mcp_allow_reads() {  # merge the read tools into permissions.allow; sets forgejo_mcp_allowed to how many
+  local list=$AGENTBOX_FORGEJO_MCP_READ_TOOLS settings=$HOME/.claude/settings.json want tmp
+  [[ -r $list ]] || { log "forgejo-mcp: WARNING no read list at $list; settings.json untouched"; return 1; }
+  want=$(jq -Rn '[inputs | select(length > 0) | "mcp__forgejo__" + .]' <"$list") || return 1
+  if [[ ! -e $settings ]]; then
+    mkdir -p "$HOME/.claude" && printf '{}\n' >"$settings" || return 1
+  fi
+  if ! jq -e 'type == "object" and ((.permissions // {}) | type == "object")
+              and ((.permissions.allow // []) | type == "array")' "$settings" >/dev/null 2>&1; then
+    log "forgejo-mcp: WARNING $settings is not usable JSON; settings.json untouched"; return 1
+  fi
+  tmp=$(mktemp "$settings.XXXXXX") || return 1
+  if jq --argjson want "$want" '
+        .permissions.allow = (
+          ((.permissions.allow // [])
+           | map(select((startswith("mcp__forgejo__") | not) or (. as $e | $want | index($e)))))
+          + ($want - (.permissions.allow // [])))' "$settings" >"$tmp"; then
+    if cmp -s "$tmp" "$settings" || jq -e --slurpfile new "$tmp" '. == $new[0]' "$settings" >/dev/null; then
+      rm -f "$tmp"
+    else
+      chmod --reference="$settings" "$tmp" 2>/dev/null || true
+      mv "$tmp" "$settings"
+    fi
+  else
+    rm -f "$tmp"; return 1
+  fi
+  forgejo_mcp_allowed=$(jq -n --argjson want "$want" '$want | length')
+}
+
+setup_forgejo_mcp() {
+  if [[ $AGENTBOX_FORGEJO_MCP == off ]]; then
+    log "forgejo-mcp off"; return 0
+  fi
+  if ! command -v claude >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+    log "forgejo-mcp: claude or jq not installed; skipped"; return 0
+  fi
+  if ! forgejo_mcp_token_usable; then
+    if forgejo_mcp_registered; then
+      claude mcp remove --scope user forgejo >/dev/null 2>&1 || true
+    fi
+    log "forgejo-mcp: no token, not registered"; return 0
+  fi
+  local outcome=kept forgejo_mcp_allowed=0
+  if ! forgejo_mcp_registered; then
+    claude mcp remove --scope user forgejo >/dev/null 2>&1 || true
+    if claude mcp add-json --scope user forgejo \
+         "{\"type\":\"stdio\",\"command\":\"$AGENTBOX_FORGEJO_MCP_COMMAND\"}" >/dev/null 2>&1; then
+      outcome=registered
+    else
+      log "forgejo-mcp: WARNING could not register the server"; return 0
+    fi
+  fi
+  if forgejo_mcp_allow_reads; then
+    log "forgejo-mcp: $outcome; $forgejo_mcp_allowed read tools allowed"
+  else
+    log "forgejo-mcp: $outcome; read tools not allowed"
   fi
 }
 
@@ -830,6 +929,7 @@ main() {
   setup_browser_mcp || true
   setup_netbird || true
   start_tetherd
+  setup_forgejo_mcp || true
   start_sshd
   start_lifeos
   log "herdr Mobile Relay: not run in the pod (docs/agentbox.md, relay-in-pod)"
