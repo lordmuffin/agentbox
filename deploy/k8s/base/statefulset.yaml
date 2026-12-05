@@ -84,6 +84,55 @@ spec:
       imagePullSecrets:
         - name: agentbox-registry-pull
       initContainers:
+        # tsf-bench-init (docs/agentbox.md §TSF, "Replay bench"): makes sure the replay bench's
+        # throwaway clone exists before tetherd starts, because tetherd refuses to start
+        # without it. A regular init container (no restartPolicy), so the agentbox container
+        # waits for it. Never fails the pod: with no key or no Forgejo it leaves an empty
+        # checkout and retries the clone on the next start. BENCH_DIR must equal
+        # TETHER_TSF_BENCH_REPO below (tests/tdd/test_tsf_bench_init.py).
+        - name: tsf-bench-init
+          image: alpine/git:v2.54.0
+          command: ["/bin/sh", "/opt/tsf-bench-init/init.sh"]
+          env:
+            - name: BENCH_DIR
+              value: /home/agent/git/tsf-bench
+            - name: BENCH_URL
+              value: ssh://git@git-ssh.apj.dev/lordmuffin/tether.git
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: home
+              mountPath: /home/agent
+            - name: runtime
+              mountPath: /run/agentbox
+            - name: tsf-bench-init-script
+              mountPath: /opt/tsf-bench-init
+              readOnly: true
+            # alpine/git has no passwd entry for uid 1000 and ssh refuses to run without one.
+            - name: tsf-bench-init-script
+              mountPath: /etc/passwd
+              subPath: passwd
+              readOnly: true
+            # The pod's own git key (the one the entrypoint installs into ~/.ssh), read only.
+            - name: git-ssh
+              mountPath: /run/secrets/agentbox/git-ssh
+              readOnly: true
+            - name: git-ssh-known-hosts
+              mountPath: /run/secrets/agentbox/git-ssh-known-hosts
+              readOnly: true
         # lifeos-user-push (docs/lifeos-user-backup.md §The push): a native sidecar
         # (restartPolicy Always) that commits ~/.config/LIFEOS/USER hourly, pushes main
         # fast-forward only and moves backup-heartbeat, which the lifeos-backup freshness
@@ -296,6 +345,25 @@ spec:
             - name: TETHER_TSF_BUILD_CMD
               value: >-
                 ["sh","-c","exec claude -p --permission-mode acceptEdits --allowedTools 'Bash(git:*)' 'Bash(make:*)' 'Bash(go:*)' 'Bash(npm:*)' < \"$1\"","tsf-build","{prompt_file}"]
+            # The TSF replay bench (tether docs/tsf.md "The replay bench"; docs/agentbox.md §TSF):
+            # shows Bench, Improve and Start probe on the PWA's Factory page. Needs a tetherd
+            # with the learning loop (agentbox >= 0.3.75, tether v1.2.2). A throwaway MAIN checkout
+            # on the home volume, never a TETHER_TSF_REPOS path (tetherd refuses to start if it is
+            # one). The name is neutral: a bench holds one repository's history, so benching another
+            # repository only changes BENCH_URL on the tsf-bench-init init container above. tetherd also
+            # refuses to start when the clone is missing; that init container creates it (or an empty
+            # fallback) on every pod start, so nothing is cloned by hand (docs/agentbox.md §TSF).
+            # Tasks stay in tetherd's default folder (<state>/tsf-bench) on the home volume, so
+            # no new volume. A probe or the improver spends agent runs, one at a time, and only
+            # when a person starts it; it never merges, pushes or asks for an approval of its own.
+            - name: TETHER_TSF_BENCH_REPO
+              value: /home/agent/git/tsf-bench
+            # The tether arena (tether docs/arena.md). Needs agentbox >= 0.3.70, whose
+            # entrypoint creates git/arena-scratch on the home volume and registers
+            # `tetherd mcp` with claude. TETHER_ARENA_REPO keeps the entrypoint's default and
+            # the judge settings are deliberately unset. Unset TETHER_ARENA to turn it off.
+            - name: TETHER_ARENA
+              value: "true"
             - name: AGENTBOX_STOP_TIMEOUT
               value: "100"
             # Private 0600 copies of the secret files (tetherd refuses a
@@ -489,6 +557,10 @@ spec:
         - name: lifeos-user-push-script
           configMap:
             name: agentbox-lifeos-user-push
+            defaultMode: 0444
+        - name: tsf-bench-init-script
+          configMap:
+            name: agentbox-tsf-bench-init
             defaultMode: 0444
         # The pinned host key of git-ssh.apj.dev, a public value kept in git.
         - name: git-ssh-known-hosts
