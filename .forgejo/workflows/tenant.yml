@@ -31,7 +31,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  HOMELAB_GITOPS_SHA: 8157a8e6536689c53d86f471629001be2db0ec82
+  HOMELAB_GITOPS_SHA: f2fca98e08ac50a68a56ec1a47182e3b42537c35
 
 jobs:
   tenant-lint:

@@ -205,7 +205,7 @@ class Workload(unittest.TestCase):
         # the cut-over PR stays a draft until that tag exists on GHCR. Never merge it against v0.2.0.
         # v0.3.6 was the first whose entrypoint makes 0600 copies of TETHER_SATELLITES' files
         # and drops an unusable one instead of letting tetherd refuse to start (Federation).
-        self.assertEqual(self.c["image"], "git.apj.dev/lordmuffin/agentbox:v0.3.65@sha256:13a8bb7ccfd4fd01ea47482e816e7b7bbaaead6dd6c0a4482858e8a28571aaf3")
+        self.assertEqual(self.c["image"], "git.apj.dev/lordmuffin/agentbox:v0.3.81@sha256:09452fadf129f11a2fb28247145d65609db502aaba49c12cb9900902783c3c74")
 
     def test_android_app_sign_in_is_all_three_settings(self):
         # tetherd refuses to start on a partial --app-* set (#895 took tether down).
