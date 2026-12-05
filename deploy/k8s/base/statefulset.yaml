@@ -178,7 +178,7 @@ spec:
               readOnly: true
       containers:
         - name: agentbox
-          image: git.apj.dev/lordmuffin/agentbox:v0.3.65@sha256:13a8bb7ccfd4fd01ea47482e816e7b7bbaaead6dd6c0a4482858e8a28571aaf3
+          image: git.apj.dev/lordmuffin/agentbox:v0.3.81@sha256:09452fadf129f11a2fb28247145d65609db502aaba49c12cb9900902783c3c74
           imagePullPolicy: IfNotPresent
           ports:
             - name: https
