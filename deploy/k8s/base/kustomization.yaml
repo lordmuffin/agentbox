@@ -22,6 +22,7 @@ resources:
   - ssh-authorized-keys-configmap.yaml
   - git-ssh-known-hosts-configmap.yaml
   - lifeos-user-push-configmap.yaml
+  - tsf-bench-init-configmap.yaml
   - ssh-pc-rbac.yaml
   - statefulset.yaml
   - service.yaml

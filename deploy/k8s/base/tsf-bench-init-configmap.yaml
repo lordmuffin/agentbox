@@ -1,0 +1,90 @@
+# The tsf-bench-init init container's script (docs/agentbox.md §TSF, "Replay bench").
+# tetherd refuses to start when TETHER_TSF_BENCH_REPO is missing or not a main checkout
+# (tether's CheckBenchRepo), and the entrypoint does not create it, so this runs on every
+# pod start, before the agentbox container. Never fatal: with no key or no Forgejo it leaves
+# an empty main checkout (marked .git/tsf-bench-fallback) so tetherd still starts, and the
+# next start tries the real clone again. A real clone is never touched beyond a fetch.
+# Tested by tests/tdd/test_tsf_bench_init.py, which runs it against throwaway repos.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agentbox-tsf-bench-init
+data:
+  # /etc/passwd for the init container: alpine/git has no entry for uid 1000, the owner of
+  # the home volume, and OpenSSH aborts with "No user exists for uid 1000" without one.
+  passwd: |
+    root:x:0:0:root:/root:/bin/sh
+    agent:x:1000:1000:agent:/home/agent:/bin/sh
+  init.sh: |
+    #!/bin/sh
+    # Makes sure $BENCH_DIR is a main checkout of $BENCH_URL. Exit 0 always; it says what it did.
+    set -u
+    DIR=${BENCH_DIR:-/home/agent/git/tsf-bench}
+    URL=${BENCH_URL:-ssh://git@git-ssh.apj.dev/lordmuffin/tether.git}
+    KEY_FILE=${KEY_FILE:-/run/secrets/agentbox/git-ssh/key}
+    KNOWN_HOSTS=${KNOWN_HOSTS:-/run/secrets/agentbox/git-ssh-known-hosts/known_hosts}
+    RUNTIME_DIR=${RUNTIME_DIR:-/run/agentbox/tsf-bench-init}
+    MARK=$DIR/.git/tsf-bench-fallback
+
+    log() { echo "tsf-bench-init: $*"; }
+
+    umask 077
+    mkdir -p "$RUNTIME_DIR"
+    trap 'rm -rf "$RUNTIME_DIR"' EXIT
+    export HOME="$RUNTIME_DIR" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+    export GIT_AUTHOR_NAME=agentbox GIT_AUTHOR_EMAIL=agentbox@localhost
+    export GIT_COMMITTER_NAME=agentbox GIT_COMMITTER_EMAIL=agentbox@localhost
+    ssh_cmd="ssh -o UserKnownHostsFile=$KNOWN_HOSTS -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15"
+    if [ -s "$KEY_FILE" ]; then
+      cp "$KEY_FILE" "$RUNTIME_DIR/id" && chmod 600 "$RUNTIME_DIR/id"
+      ssh_cmd="$ssh_cmd -i $RUNTIME_DIR/id -o IdentitiesOnly=yes"
+    else
+      log "no git key at $KEY_FILE; an ssh clone will fail"
+    fi
+    export GIT_SSH_COMMAND="$ssh_cmd"
+
+    if [ -f "$DIR/.git" ]; then
+      log "WARNING $DIR is a linked worktree, not a main checkout; tetherd will refuse to start. Left alone."
+      exit 0
+    fi
+    if [ -d "$DIR/.git" ] && [ ! -e "$MARK" ]; then
+      # A real clone: keep it current so a task's commits exist, never merge or reset it.
+      if timeout 120 git -C "$DIR" fetch -q --prune origin 2>/dev/null; then
+        log "$DIR present, fetched"
+      else
+        log "$DIR present, fetch failed (left as is)"
+      fi
+      exit 0
+    fi
+    if [ ! -d "$DIR/.git" ] && [ -n "$(ls -A "$DIR" 2>/dev/null)" ]; then
+      log "WARNING $DIR is not empty and not a git checkout; left alone"
+      exit 0
+    fi
+
+    # Missing, or the empty fallback from an earlier start: try the real clone.
+    mkdir -p "$(dirname "$DIR")" || { log "cannot create $(dirname "$DIR")"; exit 0; }
+    tmp=$DIR.tmp.$$
+    rm -rf "$tmp"
+    if timeout 300 git clone -q "$URL" "$tmp" 2>/dev/null; then
+      [ -e "$MARK" ] && rm -rf "$DIR"
+      if mv "$tmp" "$DIR"; then
+        log "cloned $URL to $DIR"
+      else
+        rm -rf "$tmp"; log "clone made but could not be moved to $DIR"
+      fi
+      exit 0
+    fi
+    rm -rf "$tmp"
+    if [ -d "$DIR/.git" ]; then
+      log "clone of $URL failed; the empty fallback stays"
+      exit 0
+    fi
+    log "clone of $URL failed; making an empty fallback so tetherd starts (retried on the next start)"
+    if mkdir -p "$DIR" && git -C "$DIR" init -q -b main \
+        && git -C "$DIR" -c commit.gpgSign=false commit -q --allow-empty -m "tsf bench placeholder" \
+        && : > "$MARK"; then
+      log "fallback made at $DIR"
+    else
+      log "WARNING could not make a fallback at $DIR; tetherd will refuse to start"
+    fi
+    exit 0

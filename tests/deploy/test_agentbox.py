@@ -547,6 +547,38 @@ class Secrets(unittest.TestCase):
         self.assertNotIn("{prompt_file}", argv[2])  # the file reaches sh as $1, never in its script
         self.assertNotIn("dangerously", argv[2])
 
+    def test_tsf_replay_bench_is_on_in_a_throwaway_clone(self):
+        # tether docs/tsf.md "The replay bench", homelab-gitops docs/agentbox.md §TSF. tetherd
+        # refuses to start when the bench repo is also a --tsf-repos path, and when it has no
+        # .git directory (CheckBenchRepo), so the path must be its own and the tsf-bench-init
+        # init container (homelab-gitops tests/tdd/test_tsf_bench_init.py) must create it.
+        # The tasks folder keeps its default (<state>/tsf-bench, on the home PVC).
+        env = {e["name"]: e.get("value") for e in self.c["env"]}
+        bench = env["TETHER_TSF_BENCH_REPO"]
+        self.assertTrue(bench.startswith("/home/agent/git/"), bench)  # on the home volume
+        repos = dict(r.split("=", 1) for r in env["TETHER_TSF_REPOS"].split(","))
+        self.assertNotIn(bench, repos.values())
+        self.assertNotIn("TETHER_TSF_BENCH_DIR", env)
+        self.assertNotIn("TETHER_TSF_ALLOW_MERGE", env)
+        # The init container clones into the same path, before the agentbox container starts.
+        inits = {c["name"]: c for c in self.pod.get("initContainers", [])}
+        init = inits["tsf-bench-init"]
+        self.assertNotIn("restartPolicy", init)  # a regular init container, not a sidecar
+        self.assertEqual({e["name"]: e.get("value") for e in init["env"]}["BENCH_DIR"], bench)
+
+    def test_tsf_replay_bench_doc_names_the_init_container(self):
+        section = platform("docs/agentbox.md").read_text().split("\n## TSF\n", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("TETHER_TSF_BENCH_REPO", section)
+        self.assertIn("tsf-bench-init", section.split("replay bench", 1)[1])
+
+    def test_arena_is_on_with_entrypoint_defaults(self):
+        # tether docs/arena.md. agentbox >= 0.3.70's entrypoint creates the scratch repo
+        # and registers `tetherd mcp`; the repo and the judge keep their defaults.
+        env = {e["name"]: e.get("value") for e in self.c["env"]}
+        self.assertEqual(env["TETHER_ARENA"], "true")
+        self.assertNotIn("TETHER_ARENA_REPO", env)
+        self.assertFalse([n for n in env if n.startswith("TETHER_ARENA_JUDGE")])
+
     def test_docs_list_every_item(self):
         text = platform("docs/agentbox.md").read_text()
         self.assertIn("## Secrets to create", text)
@@ -655,10 +687,10 @@ class TetherProxyCa(unittest.TestCase):
         (self.c,) = self.pod["containers"]
 
     def test_client_ca_is_the_reflected_server_secrets_ca_crt(self):
-        # No pasted CA ConfigMap: only sshd's authorized key, the pinned host key and the
-        # lifeos-user-push script.
+        # No pasted CA ConfigMap: only sshd's authorized key, the pinned host key, the
+        # lifeos-user-push script and the tsf-bench-init script.
         cms = by_kind(self.objs, "ConfigMap")
-        self.assertEqual([c["metadata"]["name"] for c in cms], ["agentbox-ssh-authorized-keys", "agentbox-git-ssh-known-hosts", "agentbox-lifeos-user-push"], "no pasted CA ConfigMap")
+        self.assertEqual([c["metadata"]["name"] for c in cms], ["agentbox-ssh-authorized-keys", "agentbox-git-ssh-known-hosts", "agentbox-lifeos-user-push", "agentbox-tsf-bench-init"], "no pasted CA ConfigMap")
         for cm in cms:
             self.assertNotIn("BEGIN CERTIFICATE", str(cm.get("data", {})))
         vols = {v["name"]: v for v in self.pod["volumes"]}
