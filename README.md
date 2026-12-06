@@ -55,6 +55,20 @@ The pod has no display and no user namespaces, so Chromium always runs headless 
 - A site behind a private CA needs `AGENTBOX_BROWSER_IGNORE_HTTPS_ERRORS=1`; the MCP server picks
   it up at the next start. Headed mode needs a display and is not supported.
 
+## Go module cache
+
+tether's `make test` (`go vet`, `go test`) needs its Go modules. The pod fetches them from
+proxy.golang.org through an egress rule written as Google IP ranges, which drift
+(`deploy/k8s/base/networkpolicy.yaml`), and `GOMODCACHE` is an emptyDir, so a restart empties it.
+When the range drifts, `make test` fails with "can't download Go modules".
+
+The `gomod` stage runs `go mod download` at `TETHER_REF` and the image ships the result at
+`/opt/go-mod-seed` (root-owned, ~63 MB) as a `file://` proxy: `GOPROXY=file:///opt/go-mod-seed,https://proxy.golang.org`.
+Go reads the baked modules first and only goes to the network for one the seed lacks (a
+dependency added after `TETHER_REF`). Bump `TETHER_REF` and `VERSION` together, as for tetherd, to
+refresh it. Verified by running `go vet` on tether with an empty module cache and only the
+file proxy (no network fallback).
+
 ## homelab-gitops tests
 
 homelab-gitops' `make test` runs kustomize (render, validators) and conftest (policy-verify), and

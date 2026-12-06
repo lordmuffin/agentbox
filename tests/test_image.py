@@ -136,6 +136,19 @@ class Dockerfile(unittest.TestCase):
         copies = " ".join(a for i, a in final if i == "COPY")
         self.assertIn("--from=testenv /opt/homelab-test-env /opt/homelab-test-env", copies)
 
+    def test_final_stage_has_tethers_go_modules_without_network(self):
+        # The pod's egress to proxy.golang.org drifts and GOMODCACHE is an emptyDir, so the
+        # modules ship in the image as a file:// GOPROXY that falls back to the real one.
+        last = max(n for n, (i, _) in enumerate(self.ins) if i == "FROM")
+        final = self.ins[last:]
+        envs = " ".join(a for i, a in final if i == "ENV")
+        self.assertIn("GOPROXY=file:///opt/go-mod-seed,https://proxy.golang.org", envs)
+        copies = " ".join(a for i, a in final if i == "COPY")
+        self.assertIn("--from=gomod /out/go-mod-seed /opt/go-mod-seed", copies)
+        text = DOCKERFILE.read_text()
+        self.assertIn("FROM tether-src AS gomod", text)
+        self.assertIn("go mod download", text)
+
     def test_testenv_bakes_from_a_commit_pinned_checkout(self):
         text = DOCKERFILE.read_text()
         self.assertRegex(text, r"ARG HOMELAB_GITOPS_REF=[0-9a-f]{40}\n")
