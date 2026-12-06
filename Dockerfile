@@ -182,6 +182,19 @@ RUN --mount=type=cache,target=/root/.npm \
  && CGO_ENABLED=0 make -o web build VERSION="$(git rev-parse HEAD)" \
  && install -Dm755 bin/tetherd /out/bin/tetherd
 
+# --- gomod: tether's Go module cache, in GOPROXY's on-disk layout (README §Go module cache).
+# The pod's modules come from proxy.golang.org through an IP-range egress rule that drifts
+# (deploy/k8s/base/networkpolicy.yaml), and GOMODCACHE is an emptyDir, so a restart or a
+# drifted range leaves `make test` unable to download. The final image serves this tree as a
+# file:// GOPROXY ahead of the real one, so the modules are there with no network at all.
+# Same TETHER_REF as the tetherd stage, so a bump of it rebakes the cache with it.
+FROM tether-src AS gomod
+WORKDIR /src/tether
+RUN GOMODCACHE=/tmp/gomod go mod download \
+ && mkdir -p /out/go-mod-seed \
+ && cp -a /tmp/gomod/cache/download/. /out/go-mod-seed/ \
+ && test -d /out/go-mod-seed/github.com
+
 # --- herd: bin/herd plus its personas under /usr/local/share/herd.
 FROM herd-src AS herd
 WORKDIR /src/herd
@@ -341,7 +354,7 @@ ENV PATH=/usr/local/go/bin:/opt/node/bin:/opt/jdk-17/bin:/usr/local/sbin:/usr/lo
     UV_OFFLINE=1 \
     UV_LINK_MODE=copy \
     GOTOOLCHAIN=local \
-    GOPROXY=https://proxy.golang.org \
+    GOPROXY=file:///opt/go-mod-seed,https://proxy.golang.org \
     DISABLE_AUTOUPDATER=1 \
     DISABLE_TELEMETRY=1 \
     DISABLE_ERROR_REPORTING=1 \
@@ -378,6 +391,8 @@ RUN python3 -m venv /opt/yamllint \
 # (the agent container's root filesystem is writable; they are gone at the next restart).
 COPY --from=jarvis-testenv /opt/uv/python /opt/uv/python
 COPY --from=jarvis-testenv --chown=1000:1000 /opt/uv/cache /opt/uv/cache
+# tether's Go modules as a file:// proxy (GOPROXY above; README §Go module cache). Root-owned.
+COPY --from=gomod /out/go-mod-seed /opt/go-mod-seed
 # Often changing copies, last.
 COPY --from=herd /out/usr/local/ /usr/local/
 COPY --from=tetherd /out/bin/tetherd /usr/local/bin/tetherd
