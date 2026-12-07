@@ -329,7 +329,7 @@ COPY --from=pgdg /out/pgdg.sources /etc/apt/sources.list.d/pgdg.sources
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       bash bsdextrautils ca-certificates chromium curl ffmpeg fonts-liberation fonts-noto-color-emoji \
-      gh git imagemagick jq libatomic1 libssl3t64 make openssh-client openssh-server python3 python3-pip python3-venv python3-yaml ripgrep tmux util-linux \
+      gh git imagemagick jq libatomic1 libssl3t64 make openssh-client openssh-server python3 python3-pip python3-venv python3-yaml ripgrep shellcheck tmux util-linux \
       postgresql-common postgresql-client-16 python3-pytest \
       xz-utils yt-dlp zlib1g \
  && rm -f /etc/ssh/ssh_host_* \
