@@ -45,6 +45,11 @@ ARG FORGEJO_MCP_SHA256=4ff3f2a7deee8a986cf134317dcf9eef8dee28c8dc9d46ccf7f36d559
 # The k3s2 server version.
 ARG KUBECTL_VERSION=1.36.2
 ARG KUBECTL_SHA256=1e9045ec32bea85da43de85f0065358529ea7c7a152eca78154fba5b58c27d82
+# The 1Password CLI, so `op read` works once a credential is provided. No credential or
+# service-account token is in the image (README §1Password CLI). The sha256 is of the
+# downloaded zip, hashed from cache.agilebits.com on 2026-12-09. The zip holds `op` and `op.sig`.
+ARG OP_VERSION=2.43.0
+ARG OP_SHA256=bf8618bc435d44f024459f31c7e6c55f7497dcc4f05caf0168c59edd1facc751
 # NetBird client, for the optional join to the prod-k3s overlay (README §NetBird). Pinned to
 # the version homelab-gitops scripts/prod-bootstrap/netbird-ci-join.sh uses.
 ARG NETBIRD_VERSION=0.81.3
@@ -93,6 +98,9 @@ RUN curl -fsSLo go.tgz "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
  && echo "${FORGEJO_MCP_SHA256}  /out/bin/forgejo-mcp" | sha256sum -c - \
  && curl -fsSLo /out/bin/kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
  && echo "${KUBECTL_SHA256}  /out/bin/kubectl" | sha256sum -c - \
+ && curl -fsSLo op.zip "https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_amd64_v${OP_VERSION}.zip" \
+ && echo "${OP_SHA256}  op.zip" | sha256sum -c - \
+ && unzip -q -j op.zip op -d /out/bin \
  && curl -fsSLo netbird.tgz "https://github.com/netbirdio/netbird/releases/download/v${NETBIRD_VERSION}/netbird_${NETBIRD_VERSION}_linux_amd64.tar.gz" \
  && echo "${NETBIRD_SHA256}  netbird.tgz" | sha256sum -c - \
  && tar -xzf netbird.tgz -C /out/bin netbird \
@@ -404,6 +412,7 @@ RUN chromium --version \
  && fj version \
  && forgejo-mcp --help >/dev/null \
  && kubectl version --client \
+ && op --version \
  && kustomize version && conftest --version && yamllint --version \
  && netbird version \
  && bun --version \
