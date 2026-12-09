@@ -99,6 +99,7 @@ browser CDN. The image carries:
 | uv's CPython 3.12 | `/opt/uv/python` (`UV_PYTHON_INSTALL_DIR`), root-owned | `server/.python-version` |
 | A uv cache with every wheel `uv sync --frozen` installs for `server/` and `linux/`, hatchling, and actionlint-py | `/opt/uv/cache` (`UV_CACHE_DIR`), owned by `agent` | PyPI is unreachable |
 | actionlint (`ACTIONLINT_VERSION`, sha256-checked) | `/usr/local/bin` | workflow lint without uvx |
+| 1Password CLI `op` (`OP_VERSION`, sha256-checked) | `/usr/local/bin` | `op read` once a credential is provided; see §1Password CLI |
 | PostgreSQL 16 server and client, from PGDG | `/usr/lib/postgresql/16/bin`, `pg_dump`/`pg_restore`/`psql` on PATH | the integration tests and `test_backup.py` |
 | Temurin JDK 17 (`JDK_VERSION`, sha256-checked) | `/opt/jdk-17` (`JAVA_HOME`, on PATH) | the Android build's JDK |
 | pytest for the system python3 (`python3-pytest`) | apt | `make lint`'s `scripts/lint` tests |
@@ -376,6 +377,14 @@ Still to do in homelab-gitops after this image is built and released (same order
 - [ ] The StatefulSet's image tag bump to the release that has forgejo-mcp, once that image exists.
 
 Until the mount exists the image runs as before: the step logs and skips.
+
+## 1Password CLI
+
+`op` is in the image (`OP_VERSION`, sha256-checked, from `cache.agilebits.com`), so an agent can
+run `op read "op://<vault>/<item>/<field>"` once a credential is provided. The image ships none:
+no service-account token, no 1Password item, and the entrypoint does not touch `op`. How the pod
+authenticates is a separate decision made in homelab-gitops, and `op` also needs egress to
+1Password's hosts, which the pod's NetworkPolicy does not allow today.
 
 ## Bumping
 

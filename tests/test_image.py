@@ -1476,6 +1476,32 @@ def final_stage():
     return ins[max(n for n, (i, _) in enumerate(ins) if i == "FROM"):]
 
 
+class OnePasswordCli(unittest.TestCase):
+    """README §1Password CLI: `op` is pinned and checksummed, and ships without a credential."""
+
+    def setUp(self):
+        self.text = DOCKERFILE.read_text()
+
+    def test_op_is_a_pinned_2x_release_checked_by_sha256(self):
+        self.assertRegex(self.text, r"ARG OP_VERSION=2\.\d+\.\d+\n")
+        self.assertRegex(self.text, r"ARG OP_SHA256=[0-9a-f]{64}\n")
+        self.assertIn(
+            "https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_amd64_v${OP_VERSION}.zip",
+            self.text)
+        self.assertIn('echo "${OP_SHA256}  op.zip" | sha256sum -c -', self.text)
+
+    def test_op_is_unzipped_after_the_check_and_before_the_chmod(self):
+        run = next(a for i, a in instructions() if i == "RUN" and "op.zip" in a)
+        self.assertLess(run.index("sha256sum -c -", run.index("OP_SHA256")),
+                        run.index("unzip -q -j op.zip op -d /out/bin"))
+        self.assertLess(run.index("unzip -q -j op.zip op"), run.index("chmod 0755 /out/bin/*"))
+
+    def test_no_credential_is_baked_in(self):
+        # Auth is a separate decision (a service-account token scoped to one vault).
+        for text in (self.text, ENTRYPOINT.read_text()):
+            self.assertNotIn("OP_SERVICE_ACCOUNT_TOKEN", text)
+
+
 class JarvisVoiceTools(unittest.TestCase):
     """README §jarvis-voice tests: what `make test` / `make test-all` need, baked in."""
 
@@ -1665,6 +1691,7 @@ class BuildCache(unittest.TestCase):
         ("tetherd version", "--from=tetherd "),
         ("fj version", "--from=toolchains /out/bin/"),
         ("kubectl version --client", "--from=toolchains /out/bin/"),
+        ("op --version", "--from=toolchains /out/bin/"),
         ("netbird version", "--from=toolchains /out/bin/"),
         ("bun --version", "--from=toolchains /out/bin/"),
         ("ffmpeg -version", None), ("magick -version", None), ("gh --version", None),
