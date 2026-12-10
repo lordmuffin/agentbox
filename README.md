@@ -393,8 +393,9 @@ authenticates is a separate decision made in homelab-gitops, and `op` also needs
 2. Merge to `main`. `build.yml` runs the unit tests, builds with the registry cache (a bump of
    tetherd or herd leaves the npm install layer cached), pushes `sha-<7>` and moves `deploy/lab`
    to it.
-3. To release, bump `VERSION` in a PR, merge it, and once `deploy/lab` has that commit push
-   the tag `v<VERSION>` on it. `release.yml` retags lab's image and moves `deploy/live`
+3. To release, raise `VERSION` in a PR and merge it. The `release` job in `bump-tether.yml`
+   tags the merge commit `v<VERSION>`; `release.yml` then waits for `deploy/lab` to have that
+   commit, retags lab's image and moves `deploy/live`
    ([deploy/README.md](deploy/README.md) §Release flow).
 4. Until homelab-gitops swaps to the tenant, k3s2 still runs the StatefulSet pin in
    homelab-gitops `apps/services/agentbox/`: bump it there to the new `v<VERSION>@<digest>`

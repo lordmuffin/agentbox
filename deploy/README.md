@@ -45,10 +45,12 @@ The jarvis-voice pattern (homelab-gitops `docs/release-channels.md`), on Forgejo
    existing tag with another digest), and force-moves `deploy/live` to the commit plus a
    pin of `k8s/components/image-live`. Its poll is light work, so the job also runs on the
    light lane.
-   A tether bump skips the hand tag: `bump-tether.yml` opens and auto-merges the pin PR
-   (which raises `VERSION`), and its `release` job, started by that merge to `main`, pushes
-   the `v<VERSION>` tag with `BUMP_TOKEN` so `release.yml` runs. Other `VERSION` bumps are
-   still tagged by hand.
+   No hand tag is needed: the `release` job in `bump-tether.yml` starts on any push to
+   `main` that changes `VERSION`, and when `VERSION` went up it pushes the `v<VERSION>` tag
+   with `BUMP_TOKEN` so `release.yml` runs. A tether bump gets there on its own, since
+   `bump-tether.yml` opens and auto-merges the pin PR, which raises `VERSION`. A hand bump
+   is the same: raise `VERSION` in a PR and merge it. A lowered or unchanged `VERSION` is
+   never tagged, and an existing tag is never moved.
 3. Each cluster's stub GitRepository (interval 1m) picks the move up.
 
 **Rollback** is a workflow dispatch, never a hand push: `release.yml` with an older tag

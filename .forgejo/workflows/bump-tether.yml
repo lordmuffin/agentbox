@@ -13,8 +13,9 @@ name: Bump tether pin
 #   5. that same push to main starts the `release` job below, which tags the merge commit
 #      v<VERSION>. The tag starts release.yml, which waits for deploy/lab to reach the
 #      commit, retags lab's image and moves deploy/live. So a tether release reaches live
-#      with no hands. Only a merged "tether: pin" commit that raised VERSION is tagged;
-#      any other VERSION bump is still tagged by hand (deploy/README.md §Release flow).
+#      with no hands. Any push to main that raises VERSION is tagged the same way, so a
+#      hand-made bump (raise VERSION in a PR, merge it) needs no hand tag either
+#      (deploy/README.md §Release flow). A push that leaves VERSION alone or lowers it is not.
 #
 # From tether's release workflow, after the release is published:
 #   curl -fsS -X POST -H "Authorization: token $AGENTBOX_BUMP_TOKEN" \
@@ -146,7 +147,7 @@ jobs:
             "$API/repos/$REPO/pulls/$pr/merge" || echo "::warning::auto-merge not scheduled for PR #$pr; merge it by hand"
 
   release:
-    name: Tag the merged pin as a release
+    name: Tag a raised VERSION as a release
     # Starts on the push to main that merged the pin PR (paths: VERSION). Light lane: one
     # fetch and one tag push. release.yml does the waiting and the promotion.
     if: github.event_name == 'push'
@@ -160,14 +161,10 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.BUMP_TOKEN }}
 
-      - name: Tag v<VERSION> when this is a merged tether pin
+      - name: Tag v<VERSION> when the push raised it
         run: |
           set -euo pipefail
           subject="$(git log -1 --format=%s)"
-          case "$subject" in
-            *"tether: pin "*) ;;
-            *) echo "Not a tether pin ('$subject'); a hand-made release is tagged by hand."; exit 0;;
-          esac
           # HEAD^ is the first parent of the merge, i.e. main before the PR.
           if git diff --quiet HEAD^ HEAD -- VERSION; then
             echo "VERSION did not change in ${GITHUB_SHA::7}; nothing to release."; exit 0
@@ -175,6 +172,11 @@ jobs:
           version="$(tr -d '[:space:]' < VERSION)"
           tag="v$version"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::VERSION '$version' is not x.y.z"; exit 1; }
+          # Only a raise is a release; a revert or a lowered VERSION is never tagged.
+          before="$(git show HEAD^:VERSION | tr -d '[:space:]')"
+          if [ "$(printf '%s\n%s\n' "$before" "$version" | sort -V | tail -n1)" != "$version" ] || [ "$before" = "$version" ]; then
+            echo "VERSION went from $before to $version, not up; nothing to release."; exit 0
+          fi
           if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
             echo "$tag already exists; not moving it."; exit 0
           fi
