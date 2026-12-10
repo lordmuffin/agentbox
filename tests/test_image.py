@@ -1222,8 +1222,9 @@ class WorkflowEfficiency(unittest.TestCase):
             sorted(seen), ["build.yml:move-lab", "bump-tether.yml:release", "release.yml:promote"]
         )
 
-    def test_tether_bump_cuts_the_release(self):
-        # The merged pin PR is a push to main that changes VERSION; the release job tags it.
+    def test_a_raised_version_cuts_the_release(self):
+        # Any push to main that raises VERSION (the merged tether pin PR, or a hand bump) is
+        # tagged by the release job; a lowered or unchanged VERSION is not.
         # The tag must be pushed with the user token: a job-token push starts no workflow,
         # so release.yml would never run.
         path = next(p for p in FORGEJO_WORKFLOWS if p.name == "bump-tether.yml")
@@ -1234,8 +1235,9 @@ class WorkflowEfficiency(unittest.TestCase):
         self.assertEqual(release["if"], "github.event_name == 'push'")
         self.assertEqual(release["steps"][0]["with"]["token"], "${{ secrets.BUMP_TOKEN }}")
         script = release["steps"][1]["run"]
-        for needle in ("tether: pin ", "HEAD^ HEAD -- VERSION", 'refs/tags/$tag', "git push origin"):
+        for needle in ("HEAD^ HEAD -- VERSION", "git show HEAD^:VERSION", "sort -V", 'refs/tags/$tag', "git push origin"):
             self.assertIn(needle, script)
+        self.assertNotIn("tether: pin ", script)
 
     def test_every_job_has_a_timeout(self):
         self.assertTrue(FORGEJO_WORKFLOWS)
