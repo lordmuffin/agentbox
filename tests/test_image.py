@@ -992,19 +992,46 @@ class BuildWorkflow(unittest.TestCase):
         self.assertLess(names.index("Unit and static tests"), names.index("Build and push"))
         self.assertLess(names.index("Unit and static tests"), names.index("Retag an image with the same inputs"))
 
-    def build_command(self):
+    def step_command(self, name):
         steps = {s.get("name"): s for s in self.build_job()["steps"]}
-        run = steps["Build and push"]["run"].replace("\\\n", " ")
+        run = steps[name]["run"].replace("\\\n", " ")
         (cmd,) = [l for l in run.splitlines() if " build --frontend" in l]
         return cmd
 
-    def test_the_build_imports_and_exports_the_registry_cache(self):
+    def build_command(self):
+        return self.step_command("Build and push")
+
+    def cache_command(self):
+        return self.step_command("Export the build cache")
+
+    def test_the_build_imports_the_registry_cache_and_does_not_export_it(self):
         cmd = self.build_command()
         self.assertIn('--import-cache "type=registry,ref=$IMAGE:buildcache"', cmd)
+        # Exported with the image, a layer new to both is uploaded twice at once and
+        # Forgejo panics on the second upload, failing the image push (run 616).
+        self.assertNotIn("--export-cache", cmd)
+
+    def test_the_cache_is_exported_after_the_image_in_a_step_that_cannot_fail_the_job(self):
+        steps = self.build_job()["steps"]
+        names = [s.get("name", "") for s in steps]
+        self.assertEqual(names.index("Export the build cache"), names.index("Build and push") + 1)
+        step = steps[names.index("Export the build cache")]
+        self.assertEqual(step["if"], "steps.tag.outputs.action == 'build'")
+        self.assertIs(step["continue-on-error"], True)
+        cmd = self.cache_command()
+        self.assertIn('--import-cache "type=registry,ref=$IMAGE:buildcache"', cmd)
         self.assertRegex(cmd, r'--export-cache "type=registry,ref=\$IMAGE:buildcache,[^"]*"')
+        self.assertIn("--output type=cacheonly", cmd)
+        self.assertNotIn("push=true", cmd)
+
+    def test_the_cache_build_has_the_image_builds_inputs(self):
+        # The same inputs, so every step is a hit in buildkitd and the cache matches the image.
+        inputs = lambda c: c.split(" --import-cache ")[0]
+        self.assertIn("--secret id=", inputs(self.cache_command()))
+        self.assertEqual(inputs(self.build_command()), inputs(self.cache_command()))
 
     def test_the_cache_export_is_min_and_cannot_fail_the_build(self):
-        (opts,) = re.findall(r'--export-cache "([^"]*)"', self.build_command())
+        (opts,) = re.findall(r'--export-cache "([^"]*)"', self.cache_command())
         opts = opts.split(",")
         self.assertIn("mode=min", opts)
         self.assertNotIn("mode=max", opts)  # max would export the private clones
@@ -1013,8 +1040,9 @@ class BuildWorkflow(unittest.TestCase):
         self.assertIn("oci-mediatypes=true", opts)
 
     def test_no_other_tag_is_a_cache_ref(self):
-        refs = re.findall(r'ref=([^,"\s]+)', self.build_command())
-        self.assertEqual(refs, ["$IMAGE:buildcache", "$IMAGE:buildcache"])  # import, export
+        self.assertEqual(re.findall(r'ref=([^,"\s]+)', self.build_command()), ["$IMAGE:buildcache"])  # import
+        self.assertEqual(re.findall(r'ref=([^,"\s]+)', self.cache_command()),
+                         ["$IMAGE:buildcache", "$IMAGE:buildcache"])  # import, export
         self.assertNotRegex(self.text, r"cache-(from|to)")
 
     def test_buildcache_is_not_a_deployable_or_checked_tag(self):

@@ -166,15 +166,46 @@ jobs:
             [ "$i" = 5 ] && exit 1
             sleep 3
           done
-          # Registry cache. mode=min exports only the final image's layers, which the image
-          # already ships. mode=max would also export every intermediate stage: the clones of
-          # the private tether and herd sources and the toolchain downloads. Other signed-in
-          # Forgejo users may be able to pull the package, so max could leak private source.
-          # The price of min is that a restarted buildkitd rebuilds those stages. Switch to
-          # max only once the package is confirmed private to its owner. image-manifest and
+          # Pushes the image only. The registry cache is exported in the next step, once the
+          # image's layers are in the registry: exported together, buildkit uploads a layer
+          # new to both at the same moment, and Forgejo (17.0.1) answers the second upload
+          # of the same blob with a panic (duplicate package_blob row), which failed the
+          # image push (agentbox run 616).
+          buildctl --addr tcp://buildkitd.buildkit.svc.cluster.local:1234 \
+            --tlscacert "$tls/ca.crt" --tlscert "$tls/tls.crt" --tlskey "$tls/tls.key" \
+            --tlsservername buildkitd.buildkit.svc.cluster.local \
+            build --frontend dockerfile.v0 \
+            --local context=. --local dockerfile=. \
+            --secret id=forgejo_read_token,src="$RUNNER_TEMP/forgejo-read-token" \
+            --opt platform=linux/amd64 \
+            --opt label:org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }} \
+            --opt label:org.opencontainers.image.revision=${{ github.sha }} \
+            --import-cache "type=registry,ref=$IMAGE:buildcache" \
+            --output "type=image,\"name=$IMAGE:${{ steps.version.outputs.tag }},$IMAGE:${{ steps.version.outputs.key }}\",push=true" \
+            --metadata-file "$RUNNER_TEMP/metadata.json"
+          digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/metadata.json")
+          echo "Pushed \`$IMAGE:${{ steps.version.outputs.tag }}@$digest\`" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Export the build cache
+        if: steps.tag.outputs.action == 'build'
+        # A cache that did not export costs the next build time, never this one its image.
+        continue-on-error: true
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker
+        run: |
+          tls="$RUNNER_TEMP/tls"
+          # The same build again: buildkitd still holds every step, so this only writes the
+          # cache, and the layers it shares with the image are already in the registry, so
+          # none is uploaded twice at once (see "Build and push").
+          # mode=min exports only the final image's layers, which the image already ships.
+          # mode=max would also export every intermediate stage: the clones of the private
+          # tether and herd sources and the toolchain downloads. Other signed-in Forgejo
+          # users may be able to pull the package, so max could leak private source. The
+          # price of min is that a restarted buildkitd rebuilds those stages. Switch to max
+          # only once the package is confirmed private to its owner. image-manifest and
           # oci-mediatypes store the cache as an ordinary OCI image, which Forgejo's registry
           # accepts. The login is the $DOCKER_CONFIG written above; no extra secret.
-          # ignore-error keeps a failed export from failing the build.
+          # ignore-error and continue-on-error keep a failed export from failing the job.
           buildctl --addr tcp://buildkitd.buildkit.svc.cluster.local:1234 \
             --tlscacert "$tls/ca.crt" --tlscert "$tls/tls.crt" --tlskey "$tls/tls.key" \
             --tlsservername buildkitd.buildkit.svc.cluster.local \
@@ -186,10 +217,7 @@ jobs:
             --opt label:org.opencontainers.image.revision=${{ github.sha }} \
             --import-cache "type=registry,ref=$IMAGE:buildcache" \
             --export-cache "type=registry,ref=$IMAGE:buildcache,mode=min,image-manifest=true,oci-mediatypes=true,ignore-error=true" \
-            --output "type=image,\"name=$IMAGE:${{ steps.version.outputs.tag }},$IMAGE:${{ steps.version.outputs.key }}\",push=true" \
-            --metadata-file "$RUNNER_TEMP/metadata.json"
-          digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/metadata.json")
-          echo "Pushed \`$IMAGE:${{ steps.version.outputs.tag }}@$digest\`" | tee -a "$GITHUB_STEP_SUMMARY"
+            --output type=cacheonly
 
       - name: Read the digest
         id: digest
