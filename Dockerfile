@@ -153,7 +153,7 @@ RUN apt-get update \
 WORKDIR /src
 
 FROM sources AS tether-src
-ARG TETHER_REF=1d342f132dd1cc43b9cad7fbf28bcc82d9636c12
+ARG TETHER_REF=39efbf80efb7a65cd9c92a7f154853bedb014053
 ARG SOURCE_BASE=https://git.apj.dev/lordmuffin
 RUN --mount=type=secret,id=forgejo_read_token,required=true \
     tok="$(cat /run/secrets/forgejo_read_token)" \
