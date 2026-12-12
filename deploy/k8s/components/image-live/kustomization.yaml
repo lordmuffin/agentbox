@@ -6,5 +6,5 @@ kind: Component
 # release, kept by hand only so main renders and lints. Never edit it on a deploy branch.
 images:
   - name: git.apj.dev/lordmuffin/agentbox
-    newTag: v0.3.81
-    digest: sha256:09452fadf129f11a2fb28247145d65609db502aaba49c12cb9900902783c3c74
+    newTag: v0.4.27
+    digest: sha256:37a828ee2ca39c4371eb82fa690f798ceb072b750c2de1aa62181221bccda98f
