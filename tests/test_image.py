@@ -1527,9 +1527,13 @@ class OnePasswordCli(unittest.TestCase):
         self.assertLess(run.index("unzip -q -j op.zip op"), run.index("chmod 0755 /out/bin/*"))
 
     def test_no_credential_is_baked_in(self):
-        # Auth is a separate decision (a service-account token scoped to one vault).
+        # Auth is a separate decision (a service-account token scoped to one vault). The
+        # entrypoint hands tetherd only the token file's path (TETHER_OP_SERVICE_ACCOUNT_TOKEN_FILE),
+        # never the token in an agent-visible OP_SERVICE_ACCOUNT_TOKEN variable. Comments may name it.
+        bare = re.compile(r"(?<![A-Z_])OP_SERVICE_ACCOUNT_TOKEN(?!_)")
         for text in (self.text, ENTRYPOINT.read_text()):
-            self.assertNotIn("OP_SERVICE_ACCOUNT_TOKEN", text)
+            code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+            self.assertIsNone(bare.search(code))
 
 
 class JarvisVoiceTools(unittest.TestCase):

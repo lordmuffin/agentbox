@@ -139,6 +139,13 @@
 #                             this tetherd a hub (TETHER_COMPUTERS_DIR, default $HOME/.tether/computers).
 #   TETHER_PROXY_CLIENT_CA    public CA of tether-proxy-ca, from the reflected tetherd-server-tls
 #                             Secret (/run/secrets/agentbox/tetherd-server/ca.crt)
+#   AGENTBOX_OP_TOKEN_FILE    the 1Password service-account token, vault Tether only
+#                             (/run/secrets/agentbox/op-service-account/credential). If it exists
+#                             and is non-empty, a 0600 copy in AGENTBOX_RUNTIME_DIR is named in
+#                             TETHER_OP_SERVICE_ACCOUNT_TOKEN_FILE, which turns on
+#                             `tetherd secret read|run|inject` (each read approved on the phone).
+#                             Absent or empty: the variable is unset, secret requests stay off,
+#                             one line is logged. The token is never exported or logged.
 #   TETHER_APPROVAL_TIMEOUT   (300s, tetherd's default and the PC's setting)
 #   TETHER_LOKI_URL           (http://loki-gateway.observability.svc.cluster.local)
 #   TETHER_APP_OIDC_ISSUER, TETHER_APP_OIDC_CLIENT_ID  the Android app's sign-in (tether
@@ -191,6 +198,7 @@ AGENTBOX_HMAC_KEY_FILE=${AGENTBOX_HMAC_KEY_FILE:-/run/secrets/agentbox/tether-hm
 AGENTBOX_SEAL_KEY_FILE=${AGENTBOX_SEAL_KEY_FILE:-/run/secrets/agentbox/tether-seal/key}
 AGENTBOX_VAPID_KEY_FILE=${TETHER_WEBPUSH_KEY:-/run/secrets/agentbox/tether-vapid/key}
 AGENTBOX_APP_SESSION_KEY_FILE=${TETHER_APP_SESSION_KEY_FILE:-/run/secrets/agentbox/tether-app-session/key}
+AGENTBOX_OP_TOKEN_FILE=${AGENTBOX_OP_TOKEN_FILE:-/run/secrets/agentbox/op-service-account/credential}
 AGENTBOX_GIT_SSH_KEY_FILE=${AGENTBOX_GIT_SSH_KEY_FILE:-/run/secrets/agentbox/git-ssh/key}
 AGENTBOX_GIT_SSH_KNOWN_HOSTS_FILE=${AGENTBOX_GIT_SSH_KNOWN_HOSTS_FILE:-/run/secrets/agentbox/git-ssh-known-hosts/known_hosts}
 AGENTBOX_FORGEJO_TOKEN_FILE=${AGENTBOX_FORGEJO_TOKEN_FILE:-/run/secrets/agentbox/forgejo-token/token}
@@ -649,6 +657,19 @@ start_tetherd() {
       log "tetherd suggestions off: no key at $TETHER_SUGGEST_KEY_FILE"
       unset TETHER_SUGGEST_URL TETHER_SUGGEST_KEY_FILE
     fi
+  fi
+  # 1Password secret requests (`tetherd secret read|run|inject`, tether docs/op-approvals.md).
+  # tetherd wants a regular 0600 file and the mounted Secret is a group-readable symlink, so
+  # it gets a private copy. Only the path is exported, never the token: no
+  # OP_SERVICE_ACCOUNT_TOKEN, so agents cannot read the vault around the phone approval.
+  # Without the Secret the variable stays unset and tetherd answers "secret requests are off".
+  local optoken
+  if optoken=$(private_copy "$AGENTBOX_OP_TOKEN_FILE" op-service-account.token); then
+    export TETHER_OP_SERVICE_ACCOUNT_TOKEN_FILE=$optoken
+    log "tetherd secret requests on (token copied from $AGENTBOX_OP_TOKEN_FILE)"
+  else
+    unset TETHER_OP_SERVICE_ACCOUNT_TOKEN_FILE
+    log "tetherd secret requests off: no token at $AGENTBOX_OP_TOKEN_FILE"
   fi
   # A PEM, not just a non-empty file: the tetherd-server-tls volume is optional,
   # so until reflector copies the Secret there is no CA file at all.
