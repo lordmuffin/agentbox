@@ -1714,7 +1714,7 @@ class BuildCache(unittest.TestCase):
     # brings its binary into the final stage.
     CHECKS = (
         ("claude --version", None), ("gemini --version", None), ("copilot --version", None),
-        ("playwright-mcp --version", None), ("node --version", None),
+        ("railway --version", None), ("playwright-mcp --version", None), ("node --version", None),
         ("chromium --version", None),
         ("herdr --version", "--from=toolchains /out/bin/"),
         ("herd -h", "--from=herd "),
@@ -1767,9 +1767,9 @@ class BuildCache(unittest.TestCase):
                 self.assertLess(n, herd, a)
 
     def test_no_file_copied_after_npm_is_a_name_the_npm_install_creates(self):
-        # npm's global bins are claude, gemini, copilot, playwright-mcp and playwright-core; the
+        # npm's global bins are claude, gemini, copilot, railway, playwright-mcp and playwright-core; the
         # COPYs that follow it must not overwrite them. herd installs bin/herd and share/herd.
-        npm_bins = {"claude", "gemini", "copilot", "playwright-mcp", "playwright-core"}
+        npm_bins = {"claude", "gemini", "copilot", "railway", "playwright-mcp", "playwright-core"}
         text = DOCKERFILE.read_text()
         fetched = set(re.findall(r"/out/bin/(\w[\w-]*)", text))
         self.assertTrue(fetched)
@@ -1791,7 +1791,7 @@ class BuildCache(unittest.TestCase):
     def test_the_npm_run_checks_only_what_it_installed(self):
         run = self.final[self.npm()][1]
         for check in ("claude --version", "gemini --version", "copilot --version",
-                      "playwright-mcp --version", "node --version", "npm cache clean --force"):
+                      "railway --version", "playwright-mcp --version", "node --version", "npm cache clean --force"):
             self.assertIn(check, run)
         for check in ("herdr", "tetherd", "fj version", "kubectl", "bun ", "uv ", "java", "go version"):
             self.assertNotIn(check, run)

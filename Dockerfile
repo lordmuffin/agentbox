@@ -308,6 +308,9 @@ ARG CLAUDE_CODE_VERSION=2.1.325
 # two weeks old at pinning time (0.66.0: 2026-10-27, 1.0.105: 2026-10-28).
 ARG GEMINI_CLI_VERSION=0.66.0
 ARG COPILOT_CLI_VERSION=1.0.105
+# Railway CLI, for managing and deploying to Railway projects. 5.76.0: 2026-11-26, at least two
+# weeks old at pinning time. No Railway token is in the image: log in or set RAILWAY_TOKEN.
+ARG RAILWAY_CLI_VERSION=5.76.0
 # Browser testing: playwright-core drives Debian's Chromium (no Playwright browser download,
 # which the pod couldn't do anyway); @playwright/mcp is the Claude Code MCP server for it.
 # Both older than two weeks at pinning time (1.64.1: 2026-10-14, 0.0.84: 2026-10-31).
@@ -350,7 +353,7 @@ RUN apt-get update \
 # Layer order is by how often an input changes: the npm install needs only node, so it comes
 # first and a bump of anything copied after it (tetherd and herd change most) leaves it cached.
 # Nothing copied after it may put a file in /usr/local/bin that the npm install also puts there
-# (claude, gemini, copilot, playwright-mcp, playwright-core), or it would silently win.
+# (claude, gemini, copilot, railway, playwright-mcp, playwright-core), or it would silently win.
 COPY --from=node /opt/node /opt/node
 # UV_OFFLINE: PyPI is unreachable from the pod, and online uv revalidates cached index pages
 # and fails when it can't, instead of using them, so every uv command works from the cache
@@ -373,11 +376,13 @@ ENV PATH=/usr/local/go/bin:/opt/node/bin:/opt/jdk-17/bin:/usr/local/sbin:/usr/lo
 # Claude Code's postinstall links the native linux-x64 binary from the optional dependency.
 RUN npm install -g --prefix /usr/local "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
       "@google/gemini-cli@${GEMINI_CLI_VERSION}" "@github/copilot@${COPILOT_CLI_VERSION}" \
+      "@railway/cli@${RAILWAY_CLI_VERSION}" \
       "playwright-core@${PLAYWRIGHT_CORE_VERSION}" "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" \
  && npm cache clean --force \
  && claude --version \
  && gemini --version \
  && copilot --version \
+ && railway --version \
  && playwright-mcp --version \
  && node --version
 # Rarely changing copies: Go, the single binaries, the JDK and the test environments.
