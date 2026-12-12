@@ -1605,7 +1605,7 @@ class JarvisVoiceTools(unittest.TestCase):
 
 
 class HomelabGitopsTools(unittest.TestCase):
-    """README §homelab-gitops tests: kustomize, conftest and yamllint on PATH, at the
+    """README §homelab-gitops tests: kustomize, conftest, kubeconform and yamllint on PATH, at the
     versions homelab-gitops pins (its tools.versions and requirements-dev.txt), so its
     `make test` and `make lint` run in the pod without `make tools` / `make deps` first."""
 
@@ -1620,6 +1620,10 @@ class HomelabGitopsTools(unittest.TestCase):
                      "conftest.tgz",
                      "open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/"
                      "conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz"),
+        "KUBECONFORM": ("0.6.7", "95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73",
+                        "kubeconform.tgz",
+                        "yannh/kubeconform/releases/download/v${KUBECONFORM_VERSION}/"
+                        "kubeconform-linux-amd64.tar.gz"),
     }
     # homelab-gitops requirements-dev.txt.
     YAMLLINT_VERSION = "1.35.1"
@@ -1648,6 +1652,7 @@ class HomelabGitopsTools(unittest.TestCase):
     def test_they_land_on_path_and_are_run_at_build(self):
         self.assertIn("kustomize version", self.final_runs)
         self.assertIn("conftest --version", self.final_runs)
+        self.assertIn("kubeconform -v", self.final_runs)
         self.assertIn("yamllint --version", self.final_runs)
 
     def test_yamllint_is_pinned_and_installed_offline_from_the_baked_wheelhouse(self):

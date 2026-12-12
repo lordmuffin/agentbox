@@ -71,19 +71,19 @@ file proxy (no network fallback).
 
 ## homelab-gitops tests
 
-homelab-gitops' `make test` runs kustomize (render, validators) and conftest (policy-verify), and
-its `make lint` runs yamllint. All three are on PATH, so both targets work in a fresh checkout:
+homelab-gitops' `make test` runs kustomize (render, validators), conftest (policy-verify) and kubeconform (kubeconform), and
+its `make lint` runs yamllint. All four are on PATH, so both targets work in a fresh checkout:
 
 | What | Pin | Where |
 |---|---|---|
-| kustomize, conftest | homelab-gitops `tools.versions`, same sha256 (of the linux amd64 tarball) | `/usr/local/bin` |
+| kustomize, conftest, kubeconform | homelab-gitops `tools.versions`, same sha256 (of the linux amd64 tarball) | `/usr/local/bin` |
 | yamllint | homelab-gitops `requirements-dev.txt`, installed from the baked wheelhouse | `/opt/yamllint`, linked into `/usr/local/bin` |
 
 The `testenv` stage also bakes every tool in `tools.versions` and a wheelhouse for
 `requirements-dev.txt` into `/opt/homelab-test-env` (`TDD_PREBAKED`), so `make tools` and
 `make deps` install offline into the checkout's `.tools/bin` and `.venv`, which its Makefile puts
 ahead of PATH. When homelab-gitops bumps one of these pins, bump the matching ARG here
-(`KUSTOMIZE_*`, `CONFTEST_*`, `YAMLLINT_VERSION`) along with `HOMELAB_GITOPS_REF` and `VERSION`;
+(`KUSTOMIZE_*`, `CONFTEST_*`, `KUBECONFORM_*`, `YAMLLINT_VERSION`) along with `HOMELAB_GITOPS_REF` and `VERSION`;
 until then `make tools` still gets the new version into `.tools/bin`.
 
 ## jarvis-voice tests
