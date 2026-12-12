@@ -382,9 +382,19 @@ Until the mount exists the image runs as before: the step logs and skips.
 
 `op` is in the image (`OP_VERSION`, sha256-checked, from `cache.agilebits.com`), so an agent can
 run `op read "op://<vault>/<item>/<field>"` once a credential is provided. The image ships none:
-no service-account token, no 1Password item, and the entrypoint does not touch `op`. How the pod
-authenticates is a separate decision made in homelab-gitops, and `op` also needs egress to
-1Password's hosts, which the pod's NetworkPolicy does not allow today.
+no service-account token and no 1Password item. How the pod authenticates for `op` itself is a
+decision made in homelab-gitops, and `op` also needs egress to 1Password's hosts.
+
+The entrypoint wires one thing: tetherd's approved secret requests (`tetherd secret read|run|inject`,
+tether `docs/op-approvals.md`; every read is approved on the phone).
+
+| Env | Default | Effect |
+|---|---|---|
+| `AGENTBOX_OP_TOKEN_FILE` | `/run/secrets/agentbox/op-service-account/credential` | If it exists and is non-empty, copied to a 0600 file in `AGENTBOX_RUNTIME_DIR` and named in `TETHER_OP_SERVICE_ACCOUNT_TOKEN_FILE`, which turns secret requests on. Absent or empty: the variable is unset, secret requests stay off, one line is logged. |
+
+tetherd requires a regular 0600 file, and the mounted Secret is a group-readable symlink, hence
+the copy. Only the path is exported: the token is never put in `OP_SERVICE_ACCOUNT_TOKEN` or any
+other environment variable, so the phone approval stays the only way in through tetherd.
 
 ## Bumping
 
@@ -413,7 +423,9 @@ step of `build.yml` (see [CI](#ci)).
 and the herd tabs; needs `jq`), `tests/test_prune_sessions.py` which restored agent
 bindings survive a prune, `tests/test_agentbox_pg.py` `agentbox-pg` against a fake `initdb`
 and `pg_ctl`, `tests/test_wrapper.py` the `forgejo-mcp-agentbox` wrapper and
-`tests/test_forgejo_mcp.py` the entrypoint's Forgejo MCP step (see [Forgejo MCP](#forgejo-mcp)), and
+`tests/test_forgejo_mcp.py` the entrypoint's Forgejo MCP step (see [Forgejo MCP](#forgejo-mcp)),
+`tests/test_op_token.py` its 1Password token step against a fake tetherd (see
+[1Password CLI](#1password-cli)), and
 `tests/test_image.py` holds the Dockerfile, entrypoint and workflows to their rules, and
 `tests/deploy/` the Kubernetes manifests (with `HOMELAB_GITOPS=<checkout>` and `kustomize`
 for the checks that read platform files or render; see [deploy/README.md](deploy/README.md)).
