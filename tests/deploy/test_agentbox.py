@@ -302,10 +302,13 @@ class Workload(unittest.TestCase):
         (vct,) = self.sts["spec"]["volumeClaimTemplates"]
         self.assertEqual(vct["spec"]["resources"]["requests"]["storage"], pvc)
 
-    def test_home_is_a_local_path_volume(self):
+    def test_home_is_the_static_xfs_volume(self):
+        # Never NFS (tetherd's SQLite) and never the ZFS-backed local-path: Tether's
+        # `--workspace auto` clones files only on a filesystem that can. The class and its PV
+        # are the platform's (deploy/PLATFORM-HANDOFF.md §xfs home volume).
         (vct,) = self.sts["spec"]["volumeClaimTemplates"]
         self.assertEqual(vct["metadata"]["name"], "home")
-        self.assertEqual(vct["spec"]["storageClassName"], "local-path")
+        self.assertEqual(vct["spec"]["storageClassName"], "agentbox-xfs")
         self.assertEqual(vct["spec"]["accessModes"], ["ReadWriteOnce"])
         self.assertEqual(self.mounts()["/home/agent"]["name"], "home")
 
@@ -1244,6 +1247,17 @@ class RenderParity(unittest.TestCase):
         c = statefulset(list(new.values()))["spec"]["template"]["spec"]["containers"][0]
         self.assertEqual({e["name"] for e in c["env"]} & ahead, ahead)  # still wired here
         c["env"] = [e for e in c["env"] if e["name"] not in ahead]
+        # Tenant-ahead, storage: the home claim's class. homelab-gitops moves it from
+        # local-path to agentbox-xfs at the xfs cutover (its docs/agentbox-xfs-home-runbook.md,
+        # PR 1134) and adds the cluster-scoped StorageClass and PV beside it. While the pinned
+        # homelab-gitops still says local-path, compare against that. A SHA bump past the
+        # cutover turns this off by itself, and then also needs the two objects in
+        # PLATFORM_KEPT and the handoff (PLATFORM-HANDOFF.md §xfs home volume).
+        (old_vct,) = statefulset(list(old.values()))["spec"]["volumeClaimTemplates"]
+        (new_vct,) = statefulset(list(new.values()))["spec"]["volumeClaimTemplates"]
+        self.assertEqual(new_vct["spec"]["storageClassName"], "agentbox-xfs")  # still wired here
+        if old_vct["spec"]["storageClassName"] == "local-path":
+            new_vct["spec"]["storageClassName"] = "local-path"
         self.assertEqual(set(new), set(old))
         for key in old:
             self.assertEqual(new[key], old[key], key)
