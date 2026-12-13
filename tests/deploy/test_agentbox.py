@@ -1237,6 +1237,13 @@ class RenderParity(unittest.TestCase):
                     got["metadata"] = dict(got["metadata"], namespace=want["metadata"]["namespace"])
                 self.assertEqual(got, want, key)
         new = keyed(build(LIVE))
+        # Tenant-ahead: env this repo wires that homelab-gitops' copy does not carry yet, so
+        # it only reaches the cluster at the swap. Each entry is a deliberate delta, not drift;
+        # drop it from here once the pinned homelab-gitops holds it (or after the swap).
+        ahead = {"TETHER_JEV_URL", "TETHER_JEV_KEY_FILE"}  # 377dd64, Jev on the lab litellm-proxy
+        c = statefulset(list(new.values()))["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual({e["name"] for e in c["env"]} & ahead, ahead)  # still wired here
+        c["env"] = [e for e in c["env"] if e["name"] not in ahead]
         self.assertEqual(set(new), set(old))
         for key in old:
             self.assertEqual(new[key], old[key], key)
