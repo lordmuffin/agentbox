@@ -5,11 +5,17 @@
 #
 #   - One replica. A StatefulSet never runs two agentbox-0s, and herdr, tetherd's
 #     SQLite and every worktree assume a single writer.
-#   - Home is a local-path volume, not freenas-nfs-csi: SQLite and git's locks
-#     misbehave on NFS. It ties the pod to one node, so the node is named here
+#   - Home is a local volume on an xfs (reflink=1) filesystem, not freenas-nfs-csi: SQLite
+#     and git's locks misbehave on NFS, and tetherd's `--workspace auto` clones files only
+#     where the filesystem can (the ZFS home could not). The class agentbox-xfs and its
+#     static PV are cluster-scoped, so the platform keeps them (homelab-gitops
+#     apps/services/agentbox/storage.yaml; deploy/PLATFORM-HANDOFF.md §xfs home volume).
+#     It ties the pod to one node, so the node is named here
 #     too (docs/agentbox.md §Decisions, node), inside the critical-stateful
 #     allowlist (docs/node-scheduling.md). If that node or pve3 is down,
 #     agentbox is down until it is back; recovery elsewhere is a Velero restore.
+#   - volumeClaimTemplates cannot be edited in place: changing the class means deleting the
+#     StatefulSet object with Flux suspended (homelab-gitops docs/agentbox-xfs-home-runbook.md).
 #   - Under 100Gi, or Velero's volume-policy-local skips the volume.
 #   - No API token unless ../agentbox-kubectl-readonly is enabled.
 #   - sshd (for the PC's herdr) listens on 127.0.0.1:2222 only, so it has no
@@ -638,7 +644,7 @@ spec:
         name: home
       spec:
         accessModes: ["ReadWriteOnce"]
-        storageClassName: local-path
+        storageClassName: agentbox-xfs
         resources:
           requests:
             storage: 80Gi

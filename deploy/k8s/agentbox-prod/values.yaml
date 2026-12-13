@@ -42,6 +42,11 @@
 # hcloud-volumes attaches only to Hetzner nodes: if S1's node is not a Hetzner server,
 # this must change with it. The claim size stays 80Gi (Velero's volume-policy-local skips
 # 100Gi and up; prod has no Velero yet).
+# k3s2's home is an xfs volume so tetherd's `--workspace auto` can clone files (base
+# statefulset.yaml). hcloud-volumes formats ext4 by default, so on prod `auto` falls back to
+# plain worktrees, as it did on ZFS; nothing breaks. Getting clones here is a prod platform
+# change (an xfs class in homelab-gitops apps/prod/hcloud-csi, then this value), and moving an
+# existing volume to another filesystem is a copy, not a setting.
 - op: replace
   path: /spec/volumeClaimTemplates/0/spec/storageClassName
   value: hcloud-volumes

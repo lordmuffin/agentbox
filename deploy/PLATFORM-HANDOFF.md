@@ -219,6 +219,34 @@ metadata:
 type: kubernetes.io/service-account-token
 ```
 
+### 5. xfs home volume: StorageClass `agentbox-xfs` and PV `agentbox-home-xfs`
+
+Not copied here, on purpose: both are cluster-scoped (`flux_tenant_lint` rules
+`cluster-scoped`), and the platform's copy is the truth,
+homelab-gitops `apps/services/agentbox/storage.yaml`, built by hand following
+`docs/agentbox-xfs-home-runbook.md` there (a sparse zvol on pve, xfs with `reflink=1`, mounted
+at `/mnt/agentbox-home` on the node). This repo's StatefulSet names the class
+(`volumeClaimTemplates`, `storageClassName: agentbox-xfs`) so that tetherd's
+`--workspace auto` can clone files; on the ZFS-backed local-path home it could not.
+
+What the platform keeps, in words (no `yaml` fence: the tests parse those as manifests):
+
+- StorageClass `agentbox-xfs`: provisioner `kubernetes.io/no-provisioner`,
+  `volumeBindingMode: WaitForFirstConsumer`, `reclaimPolicy: Retain`.
+- PV `agentbox-home-xfs`: `local.path: /mnt/agentbox-home`, 80Gi (nominal, under Velero's 100Gi
+  skip), `ReadWriteOnce`, `Retain`, class `agentbox-xfs`, no `claimRef`, node affinity
+  `kubernetes.io/hostname In [<the node in the StatefulSet's nodeSelector>]`.
+
+**At the swap**, bump `HOMELAB_GITOPS_SHA` (`.forgejo/workflows/tenant.yml`) past the xfs
+cutover only together with: both objects in `PLATFORM_KEPT` and the handoff in
+`tests/deploy/test_agentbox.py`, and the node pin below (base still names agent-b, today's
+home is agent-c: that drift predates this section). `RenderParity` carries a tenant-ahead
+exception for the class until then.
+
+**prod** does not change: `agentbox-prod/values.yaml` patches the class to `hcloud-volumes`
+(ext4 by default, so Tether falls back to plain worktrees there). An xfs class for
+hcloud volumes is a prod platform change (`apps/prod/hcloud-csi`), not a tenant one.
+
 ## Platform changes the swap needs (S5)
 
 1. **Orphan, then swap** (`docs/flux-tenants.md` §Moving an app). The old Kustomizations
