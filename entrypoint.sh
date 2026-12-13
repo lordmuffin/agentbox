@@ -184,6 +184,7 @@
 #   TETHER_BROWSER_BIN        tetherd's Browser pane Chromium (AGENTBOX_CHROMIUM, /usr/bin/chromium)
 #   TETHER_BROWSER_NO_SANDBOX (true: the pod has no user namespaces; tether docs/host-browser.md §Containers)
 #   TETHER_FORGE_WEB          (git-ssh.apj.dev=https://git.apj.dev, for Open on Forgejo and the pane's allow-list)
+#   TETHER_BLOCKS             (true: the block tools list_blocks/get_block/run_block; each run is approved on the phone)
 #   TETHER_ALLOWED_USERS etc. any other TETHER_* setting is passed through to tetherd as is.
 set -euo pipefail
 
@@ -686,6 +687,11 @@ start_tetherd() {
   export TETHER_BROWSER_NO_SANDBOX=${TETHER_BROWSER_NO_SANDBOX:-true}
   # Origins are ssh://git@git-ssh.apj.dev/..., whose web pages are on git.apj.dev.
   export TETHER_FORGE_WEB=${TETHER_FORGE_WEB:-git-ssh.apj.dev=https://git.apj.dev}
+  # Supervised execution blocks (tether docs/blocks.md): without this tetherd leaves
+  # list_blocks, get_block and run_block out of `tetherd mcp`. Each run is a command, so
+  # tetherd asks for a device approval first and runs it inside a worktree it knows; blocks
+  # need no data dir and no egress beyond the pod's own. Set TETHER_BLOCKS=false to turn off.
+  export TETHER_BLOCKS=${TETHER_BLOCKS:-true}
   tetherd serve </dev/null &
   tetherd_pid=$!
   log "tetherd started (pid $tetherd_pid, proxy ${TETHER_PROXY_ADDR:-off})"
