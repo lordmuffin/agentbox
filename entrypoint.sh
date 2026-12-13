@@ -160,6 +160,9 @@
 #   TETHER_SUGGEST_KEY_FILE   litellm-proxy key for suggestions (unset: none). Replaced by a 0600
 #                             copy in AGENTBOX_RUNTIME_DIR; if the file is missing or empty,
 #                             TETHER_SUGGEST_URL is unset too and suggestions are off (logged).
+#   TETHER_JEV_KEY_FILE       litellm-proxy key for Jev (ask_jev_file/ask_jev_files and the approval
+#                             check). Replaced by a 0600 copy; if the file is missing or empty,
+#                             TETHER_JEV_URL is unset too and Jev is off (logged).
 #   TETHER_SATELLITES         hub federation, name=secret-file,... (tether docs/federation.md;
 #                             unset: not a hub). Each file gets a 0600 copy and the list is
 #                             rewritten to the copies. A satellite whose file is missing, empty,
@@ -657,6 +660,17 @@ start_tetherd() {
     else
       log "tetherd suggestions off: no key at $TETHER_SUGGEST_KEY_FILE"
       unset TETHER_SUGGEST_URL TETHER_SUGGEST_KEY_FILE
+    fi
+  fi
+  # Jev (tether docs/jev.md): the same litellm-proxy and key as suggestions, so the same
+  # private-copy rule; with no key Jev is turned off, not sent without one.
+  if [[ -n ${TETHER_JEV_KEY_FILE:-} ]]; then
+    local jev_key
+    if jev_key=$(private_copy "$TETHER_JEV_KEY_FILE" jev.key); then
+      export TETHER_JEV_KEY_FILE=$jev_key
+    else
+      log "tetherd jev off: no key at $TETHER_JEV_KEY_FILE"
+      unset TETHER_JEV_URL TETHER_JEV_KEY_FILE
     fi
   fi
   # 1Password secret requests (`tetherd secret read|run|inject`, tether docs/op-approvals.md).

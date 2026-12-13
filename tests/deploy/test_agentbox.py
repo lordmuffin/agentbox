@@ -521,6 +521,12 @@ class Secrets(unittest.TestCase):
         self.assertEqual(env["TETHER_SUGGEST_KEY_FILE"]["value"], SUGGEST_KEY)
         self.assertIn(SUGGEST_KEY, self.files())
 
+    def test_jev_uses_the_lab_proxy_and_agentboxs_own_key_file(self):
+        env = {e["name"]: e.get("value") for e in self.c["env"]}
+        self.assertEqual(env["TETHER_JEV_URL"], "https://litellm-proxy.lab.apj.dev")
+        self.assertEqual(env["TETHER_JEV_KEY_FILE"], SUGGEST_KEY)
+        self.assertIn(SUGGEST_KEY, self.files())
+
     def test_tsf_is_on_with_merge_off(self):
         # tether docs/tsf.md, docs/agentbox.md §TSF. The code default of --tsf stays off;
         # only this deployment turns it on, and never --tsf-allow-merge.

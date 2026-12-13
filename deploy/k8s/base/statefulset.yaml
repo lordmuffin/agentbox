@@ -262,6 +262,16 @@ spec:
               value: qwen3.8-flash-next
             - name: TETHER_SUGGEST_KEY_FILE
               value: /run/secrets/agentbox/litellm-proxy-key/password
+            # Jev (tether docs/jev.md): the small model behind the same litellm-proxy
+            # (alias `jev`, tetherd's default --jev-model) with agentbox's same caller key
+            # (a file; the entrypoint swaps in a 0600 copy, or turns Jev off without one).
+            # It adds the ask_jev_file and ask_jev_files agent tools AND a semantic check
+            # on Bash/Write/Edit approvals: a call Jev is sure is safe skips the phone.
+            # Fails closed: a timeout or error sends the call to the phone as before.
+            - name: TETHER_JEV_URL
+              value: https://litellm-proxy.lab.apj.dev
+            - name: TETHER_JEV_KEY_FILE
+              value: /run/secrets/agentbox/litellm-proxy-key/password
             # Approvals reach the phone by Web Push (UnifiedPush through ntfy.apj.dev,
             # which egress reaches through traefik:8443), not Home Assistant: no
             # TETHER_HA_* here, and no HA token mounted. Needs a tetherd with

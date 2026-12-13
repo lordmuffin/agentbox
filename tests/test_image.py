@@ -186,6 +186,12 @@ class Entrypoint(unittest.TestCase):
         # (homelab-gitops test_tether_proxy.py checks the StatefulSet sets it).
         self.assertIn("export TETHER_PROXY_ADDR=$POD_IP:7443", self.text)
 
+    def test_jev_key_is_a_private_copy_and_jev_goes_off_without_it(self):
+        # Same rule as suggestions: tetherd refuses a group-readable key file.
+        start = self.text.split("start_tetherd() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn('private_copy "$TETHER_JEV_KEY_FILE" jev.key', start)
+        self.assertIn("unset TETHER_JEV_URL TETHER_JEV_KEY_FILE", start)
+
     def test_blocks_are_on_for_tetherd_and_overridable(self):
         # tetherd registers list_blocks/get_block/run_block only when started with
         # --blocks (TETHER_BLOCKS=true); a plain `tetherd serve` leaves them out of TetherMCP.
