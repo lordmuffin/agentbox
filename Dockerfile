@@ -170,7 +170,7 @@ RUN --mount=type=secret,id=forgejo_read_token,required=true \
  && git -C tether -c advice.detachedHead=false checkout --quiet "${TETHER_REF}"
 
 FROM sources AS herd-src
-ARG HERD_REF=153051cb802de27a1fe0f18597e98fbe1c5a6b8e
+ARG HERD_REF=2ef10464961304364e1f47dfcf7190c84f719a0f
 ARG SOURCE_BASE=https://git.apj.dev/lordmuffin
 RUN --mount=type=secret,id=forgejo_read_token,required=true \
     tok="$(cat /run/secrets/forgejo_read_token)" \

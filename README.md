@@ -177,6 +177,7 @@ tetherd (agents' shells don't inherit them):
 | `TETHER_BROWSER_BIN` | `$AGENTBOX_CHROMIUM` (`/usr/bin/chromium`) | tetherd would find `chromium` on `PATH` anyway; this pins it to the binary the Playwright tools use. |
 | `TETHER_BROWSER_NO_SANDBOX` | `true` | The pod has no user namespaces, so a sandboxed Chromium exits with "No usable sandbox!". Without the sandbox a renderer exploit runs as `agent`; the pod is the boundary (tether `docs/host-browser.md` §Containers). |
 | `TETHER_FORGE_WEB` | `git-ssh.apj.dev=https://git.apj.dev` | Origins are `ssh://git@git-ssh.apj.dev/...`; their web pages, and the URL bar's `auto` allow-list, are on `git.apj.dev`. |
+| `TETHER_BLOCKS` | `true` | tetherd registers `list_blocks`, `get_block` and `run_block` (tether `docs/blocks.md`) only when started with `--blocks`; without it TetherMCP has no block tools. Each `run_block` opens a device approval and runs in a known worktree. Needs no data dir or extra egress. `false` turns it off. |
 
 Set any of them on the StatefulSet to override; `TETHER_BROWSER=off` turns the pane off.
 `tetherd doctor`'s `browser` line shows the Chromium version and the profile

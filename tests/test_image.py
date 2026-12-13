@@ -186,6 +186,14 @@ class Entrypoint(unittest.TestCase):
         # (homelab-gitops test_tether_proxy.py checks the StatefulSet sets it).
         self.assertIn("export TETHER_PROXY_ADDR=$POD_IP:7443", self.text)
 
+    def test_blocks_are_on_for_tetherd_and_overridable(self):
+        # tetherd registers list_blocks/get_block/run_block only when started with
+        # --blocks (TETHER_BLOCKS=true); a plain `tetherd serve` leaves them out of TetherMCP.
+        start = self.text.split("start_tetherd() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("export TETHER_BLOCKS=${TETHER_BLOCKS:-true}", start)
+        self.assertLess(start.index("export TETHER_BLOCKS="), start.index("tetherd serve"))
+        self.assertNotIn("--blocks", start)  # one way to set it: the env var
+
     def test_proxy_stays_off_without_a_pem_ca(self):
         # A non-empty file is not enough: the listener needs a PEM CA.
         self.assertIn("BEGIN CERTIFICATE", self.text)
@@ -1838,6 +1846,14 @@ class BuildCache(unittest.TestCase):
         self.assertIn("HERD_REF", " ".join(a for i, a in herd))
         self.assertNotIn("TETHER_REF", " ".join(a for i, a in herd))
         self.assertEqual(stage("herd")[0][1].split()[0], "herd-src")
+
+    def test_herd_ref_is_a_full_sha_with_plan_status(self):
+        # tetherd's herd reader (list_herd_plans) runs `herd plan status`, which landed in
+        # herd #27. The Nov 10 pin below predates it, so tetherd answered "too_old".
+        refs = re.findall(r"^ARG HERD_REF=(\S+)$", DOCKERFILE.read_text(), re.M)
+        self.assertEqual(len(refs), 1)
+        self.assertRegex(refs[0], r"^[0-9a-f]{40}$")
+        self.assertNotEqual(refs[0], "153051cb802de27a1fe0f18597e98fbe1c5a6b8e")
 
     def test_node_is_pinned_once_in_the_node_stage(self):
         text = DOCKERFILE.read_text()
