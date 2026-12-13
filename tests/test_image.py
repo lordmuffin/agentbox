@@ -403,6 +403,25 @@ class TsfShell(unittest.TestCase):
         self.assertIn("tetherd tsf classifier off", logs[0])
         self.assertEqual(logs[-1], "agentbox: tetherd tsf on (classifier off)")
 
+    def test_forge_token_becomes_a_0600_copy(self):
+        tok = self.tmp / "mnt" / "forge"
+        tok.write_text("t" * 40 + "\n")
+        tok.chmod(0o440)
+        logs, out = self.run_tsf(TETHER_TSF="1", TETHER_INGRESS_SECRET_FILE=str(self.ingress),
+                                 TETHER_TSF_ALLOW_PR="1", TETHER_TSF_FORGE_TOKEN_FILE=str(tok))
+        copy = self.run_dir / "tsf-forge.token"
+        self.assertEqual(out["TETHER_TSF_FORGE_TOKEN_FILE"], str(copy))
+        self.assertEqual(out["TETHER_TSF_ALLOW_PR"], "1")
+        self.assertEqual(stat.S_IMODE(copy.stat().st_mode), 0o600)
+        self.assertEqual(copy.read_text(), tok.read_text())
+
+    def test_no_forge_token_turns_pull_requests_off_only(self):
+        logs, out = self.run_tsf(TETHER_TSF="1", TETHER_INGRESS_SECRET_FILE=str(self.ingress),
+                                 TETHER_TSF_ALLOW_PR="1", TETHER_TSF_FORGE_URL="https://git.example",
+                                 TETHER_TSF_FORGE_TOKEN_FILE=f"{self.tmp}/mnt/nope")
+        self.assertEqual(set(out), {"TETHER_TSF", "TETHER_INGRESS_SECRET_FILE", "TETHER_TSF_FORGE_URL"})
+        self.assertIn("tetherd tsf pull requests off", logs[-1])
+
     def test_tsf_off_touches_nothing(self):
         for v in (None, "0", "false"):
             with self.subTest(v=v):
