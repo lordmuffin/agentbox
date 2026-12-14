@@ -176,7 +176,9 @@
 #                             pipeline (tether docs/tsf.md; unset: off). Both files get 0600
 #                             copies. No webhook secret: TETHER_TSF is unset (off, logged). No
 #                             classifier key: TETHER_TSF_CLASSIFIER_URL is unset too (logged), so
-#                             tetherd acts on no event. The other TETHER_TSF_* pass through.
+#                             tetherd acts on no event. TETHER_TSF_FORGE_TOKEN_FILE (pull requests,
+#                             --tsf-allow-pr) gets a 0600 copy too; a missing token unsets it and
+#                             TETHER_TSF_ALLOW_PR (logged). The other TETHER_TSF_* pass through.
 #   TETHER_ARENA, TETHER_ARENA_REPO  the multi-agent arena (tether docs/arena.md; unset: off).
 #                             The repo defaults to git/arena-scratch under $HOME and is created
 #                             with one empty commit if missing; `tetherd mcp` is registered with
@@ -585,6 +587,16 @@ tsf_secrets() {
   fi
   [[ -n ${TETHER_TSF_CLASSIFIER_URL:-} ]] && classifier=on
   log "tetherd tsf on (classifier $classifier)"
+  # Pull requests (--tsf-allow-pr) need the forge token as a 0600 file too. Without a usable
+  # one they go off (runs end ready for review) and the pipeline carries on.
+  if [[ -n ${TETHER_TSF_FORGE_TOKEN_FILE:-} ]]; then
+    if copy=$(private_copy "$TETHER_TSF_FORGE_TOKEN_FILE" tsf-forge.token); then
+      export TETHER_TSF_FORGE_TOKEN_FILE=$copy
+    else
+      log "tetherd tsf pull requests off: no forge token at $TETHER_TSF_FORGE_TOKEN_FILE"
+      unset TETHER_TSF_FORGE_TOKEN_FILE TETHER_TSF_ALLOW_PR
+    fi
+  fi
 }
 
 # The arena (TETHER_ARENA, tether docs/arena.md). tetherd needs TETHER_ARENA_REPO, a
