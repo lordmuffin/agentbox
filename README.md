@@ -1,7 +1,7 @@
 # agentbox
 
 The container image behind the `agentbox` StatefulSet on k3s2: herdr, herd, Claude Code,
-Gemini CLI, Copilot CLI and tetherd in one image, plus the entrypoint that resumes herd plans after a restart.
+Gemini CLI, Copilot CLI, Antigravity CLI and tetherd in one image, plus the entrypoint that resumes herd plans after a restart.
 
 - Image: `git.apj.dev/lordmuffin/agentbox:sha-<7>` for every `main` commit and
   `:v<VERSION>` for a release. No image is built on GitHub or pushed to GHCR any more.
