@@ -249,7 +249,13 @@ RUN --mount=type=secret,id=forgejo_read_token,required=true \
  && git -c http.extraHeader="$auth" clone --quiet "$SOURCE_BASE/homelab-gitops.git" homelab-gitops \
  && git -C homelab-gitops -c advice.detachedHead=false checkout --quiet "${HOMELAB_GITOPS_REF}"
 WORKDIR /src/homelab-gitops
-RUN TDD_PREBAKED=/opt/homelab-test-env scripts/tdd/prebake.sh
+# install-tools.sh has no curl timeout, so one stalled GitHub release download hangs the
+# build for 300s and fails it (exit 28). Bound each attempt and retry: a finished tool is
+# skipped on the next pass (its sha256 is already recorded), so a retry resumes, not restarts.
+RUN for attempt in 1 2 3 4; do \
+      TDD_PREBAKED=/opt/homelab-test-env timeout 120 scripts/tdd/prebake.sh && exit 0; \
+      echo "prebake attempt $attempt failed; retrying" >&2; sleep 5; \
+    done; exit 1
 
 # --- jarvis-testenv: jarvis-voice's Python test dependencies (README §jarvis-voice tests).
 # PyPI is not on the pod's egress allowlist, so the pod's `uv sync` can only install from a
