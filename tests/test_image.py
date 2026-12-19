@@ -1759,6 +1759,7 @@ class BuildCache(unittest.TestCase):
         ("railway --version", None), ("playwright-mcp --version", None), ("node --version", None),
         ("chromium --version", None),
         ("herdr --version", "--from=toolchains /out/bin/"),
+        ("agy --version", "--from=toolchains /out/bin/"),
         ("herd -h", "--from=herd "),
         ("tetherd version", "--from=tetherd "),
         ("fj version", "--from=toolchains /out/bin/"),

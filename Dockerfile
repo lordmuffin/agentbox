@@ -1,4 +1,4 @@
-# agentbox image: herdr + herd + Claude Code + Gemini CLI + Copilot CLI + tetherd, plus the tools the agents use.
+# agentbox image: herdr + herd + Claude Code + Gemini CLI + Copilot CLI + Antigravity CLI + tetherd, plus the tools the agents use.
 # homelab-gitops docs/agentbox.md §Image. Built by .forgejo/workflows/build.yml on the
 # in-cluster buildkitd, which passes the Forgejo read token as a BuildKit secret:
 #
@@ -42,6 +42,14 @@ ARG FJ_SHA256=6803c12eed17bfadb40ba95da2a6ab58f9b4a7dc10eabfe3512fce7e2fe6216f
 # also redoes tests/fixtures/forgejo-mcp-tools.json (tests/capture_forgejo_mcp_tools.sh).
 ARG FORGEJO_MCP_VERSION=0.0.7
 ARG FORGEJO_MCP_SHA256=4ff3f2a7deee8a986cf134317dcf9eef8dee28c8dc9d46ccf7f36d5597b832d1
+# Antigravity CLI (agy), which tether starts by bare command name. 1.6.1: 2026-12-18, so UNDER the
+# two-week rule: it is the only build pinnable by URL (the release path carries a build id, and the
+# manifest lists only the latest). The sha256 is of cli_linux_x64.tar.gz, taken after its sha512
+# matched the release manifest (antigravity-cli-auto-updater-974169037036.us-central1.run.app/
+# manifests/linux_amd64.json). The tarball holds one file, `antigravity`; it is installed as agy.
+ARG AGY_VERSION=1.6.1
+ARG AGY_BUILD=5833254750781440
+ARG AGY_SHA256=773d7e6bdcd48d5d522e09ffa100b56d3247a95d570f41ad72fe4ce4dd2f963b
 # The k3s2 server version.
 ARG KUBECTL_VERSION=1.36.2
 ARG KUBECTL_SHA256=1e9045ec32bea85da43de85f0065358529ea7c7a152eca78154fba5b58c27d82
@@ -98,6 +106,10 @@ RUN curl -fsSLo go.tgz "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
  && tar -xzf fj.tgz -C /out/bin fj \
  && curl -fsSLo /out/bin/forgejo-mcp "https://github.com/raohwork/forgejo-mcp/releases/download/v${FORGEJO_MCP_VERSION}/forgejo-mcp.linux.amd64" \
  && echo "${FORGEJO_MCP_SHA256}  /out/bin/forgejo-mcp" | sha256sum -c - \
+ && curl -fsSLo agy.tgz "https://storage.googleapis.com/antigravity-public/antigravity-cli/${AGY_VERSION}-${AGY_BUILD}/linux-x64/cli_linux_x64.tar.gz" \
+ && echo "${AGY_SHA256}  agy.tgz" | sha256sum -c - \
+ && tar -xzf agy.tgz -O antigravity > /out/bin/agy \
+ && chmod 0755 /out/bin/agy \
  && curl -fsSLo /out/bin/kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
  && echo "${KUBECTL_SHA256}  /out/bin/kubectl" | sha256sum -c - \
  && curl -fsSLo op.zip "https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_amd64_v${OP_VERSION}.zip" \
@@ -417,6 +429,7 @@ COPY --from=tetherd /out/bin/tetherd /usr/local/bin/tetherd
 # Every check that needs a copied binary, in one RUN after the last copy.
 RUN chromium --version \
  && herdr --version \
+ && agy --version \
  && herd -h >/dev/null \
  && tetherd version \
  && fj version \
