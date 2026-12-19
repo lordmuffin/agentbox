@@ -152,7 +152,8 @@ class Dockerfile(unittest.TestCase):
     def test_testenv_bakes_from_a_commit_pinned_checkout(self):
         text = DOCKERFILE.read_text()
         self.assertRegex(text, r"ARG HOMELAB_GITOPS_REF=[0-9a-f]{40}\n")
-        self.assertIn("TDD_PREBAKED=/opt/homelab-test-env scripts/tdd/prebake.sh", text)
+        # The build bounds each attempt with `timeout`, so allow a wrapper between the env and the script.
+        self.assertRegex(text, r"TDD_PREBAKED=/opt/homelab-test-env (?:timeout \d+ )?scripts/tdd/prebake\.sh")
 
     def test_tests_and_ci_stay_out_of_the_image(self):
         ignore = (ROOT / ".dockerignore").read_text().split()
