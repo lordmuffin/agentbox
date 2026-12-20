@@ -18,8 +18,9 @@
 #   1. A Computer added in the hub's PWA (More > Computers). The sheet shows an env block
 #      ONCE with TETHER_SATELLITE_NAME=agentbox-hub.<tenant id> and the secret. Put that
 #      name in the value below, the secret in 1Password item agentbox-hub-tether-hub-secret.
-#      Today the hub keeps such secrets in an emptyDir (docs/tetherd-hub.md "Not done yet"),
-#      so they would vanish at a hub restart: persist the hub's computers dir first.
+#      The hub keeps such secrets in /data/computers on its data volume (homelab-gitops
+#      docs/tetherd-hub.md), so they survive a hub restart; losing one means removing the
+#      Computer and adding it again.
 #   2. The hub lists it in its own TETHER_SATELLITES (operator tenant, plain name). The value
 #      below, `agentbox-hub`, is right as it stands, and the hub mounts the same item.
 # Until a secret exists in the item the entrypoint logs "satellite off" and nothing dials.

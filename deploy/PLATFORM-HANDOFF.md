@@ -420,8 +420,8 @@ traefik `:8444` egress.
 - **The hub accepts the satellite.** A satellite dials out through Traefik (the hub's
   `tetherd-hub-ingress` already admits Traefik on 7443). The hub needs the matching secret
   and name: either a Computer added in its PWA (wire name `agentbox-hub.<tenant id>`, whose
-  secret the hub keeps in its `--computers-dir`, an `emptyDir` today, so it is lost at a hub
-  restart: make that directory persistent first) or an entry
+  secret the hub keeps in its `--computers-dir`, `/data/computers` on its data volume, so
+  it survives a hub restart) or an entry
   `agentbox-hub=<file of agentbox-hub-tether-hub-secret>` in the hub's `TETHER_SATELLITES`
   (plain name, operator tenant). The overlay says `TETHER_SATELLITE_NAME=agentbox-hub`;
   for the first form change that one value to the wire name the sheet shows
