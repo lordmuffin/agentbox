@@ -814,7 +814,7 @@ class FluxWiring(unittest.TestCase):
             kus = yaml.safe_load((FLUX / entry / "kustomization.yaml").read_text())
             self.assertEqual(kus["resources"], ["agentbox.yaml"], entry)
         self.assertEqual(sorted(str(p.relative_to(FLUX).parent) for p in FLUX.rglob("kustomization.yaml")),
-                         sorted(ENTRIES))
+                         sorted([*ENTRIES, HUB_ENTRY]))  # HUB_ENTRY: HubInstance below
 
     def test_one_name_in_both_k3s2_channels(self):
         # The stub moving k3s2 from live to lab then updates one Kustomization's path;
@@ -1358,6 +1358,227 @@ class Prod(unittest.TestCase):
         self.assertIn("cannot schedule until stream S1", text)
         self.assertIn("homelab.apj.dev/agentbox", text)
         self.assertIn("cannot schedule yet", (PROD / "values.yaml").read_text().lower())
+
+
+HUB = DEPLOY / "k8s/agentbox-hub"
+HUB_NAMESPACE = "agentbox-hub"
+HUB_ENTRY = "k3s2/hub"
+# Every 1Password item the hub instance reads, field and whether its volume is optional.
+HUB_ITEMS = {
+    "agentbox-tether-hmac": ("agentbox-hub-tether-hmac", False),
+    "agentbox-tether-hub-secret": ("agentbox-hub-tether-hub-secret", True),
+    "agentbox-registry-pull": ("agentbox-hub-registry-pull", None),  # imagePullSecret, not a volume
+    "agentbox-forgejo-token": ("agentbox-hub-forgejo-token", False),
+    "agentbox-git-ssh": ("agentbox-hub-git-ssh", True),
+    "agentbox-anthropic-api-key": ("agentbox-hub-anthropic-api-key", True),
+}
+# tether/entrypoint.sh: a DNS label, or the <label>.<tenant id> a multi-tenant hub's
+# Computers sheet shows (tether internal/events.OriginPattern).
+SATELLITE_NAME = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]{1,12})?$")
+CLUSTER_SCOPED = {"Namespace", "PriorityClass", "ClusterRole", "ClusterRoleBinding", "Secret",
+                  "StorageClass", "PersistentVolume", "CustomResourceDefinition"}
+
+
+@needs_kustomize
+class HubInstance(unittest.TestCase):
+    """deploy/k8s/agentbox-hub: a second agentbox on k3s2, a satellite of the Tether hub
+    (deploy/README.md §Hub instance). It must add nothing cluster-scoped, share no secret
+    with the live instance, and leave the live instance's renders as they were."""
+
+    def setUp(self):
+        self.objs = build(HUB)
+        self.sts = statefulset(self.objs)
+        self.pod = self.sts["spec"]["template"]["spec"]
+        (self.c,) = self.pod["containers"]
+        self.env = {e["name"]: e for e in self.c["env"]}
+
+    # -- the entry ---------------------------------------------------------------------
+    def test_entry_is_its_own_kustomization_not_agentbox(self):
+        (flux,) = docs(FLUX / HUB_ENTRY / "agentbox.yaml")
+        self.assertEqual(flux["metadata"], {"name": "agentbox-hub"})
+        spec = flux["spec"]
+        self.assertEqual(spec["serviceAccountName"], "flux-tenant")
+        self.assertEqual(spec["path"], "./deploy/k8s/agentbox-hub")
+        self.assertIs(spec["prune"], True)
+        self.assertIs(spec["wait"], False)
+        self.assertEqual(spec["sourceRef"], {"kind": "GitRepository", "name": "flux-tenant"})
+        self.assertNotIn("dependsOn", spec)
+        kus = yaml.safe_load((FLUX / HUB_ENTRY / "kustomization.yaml").read_text())
+        self.assertEqual(kus["resources"], ["agentbox.yaml"])
+        others = {docs(FLUX / e / "agentbox.yaml")[0]["metadata"]["name"] for e in ENTRIES}
+        self.assertEqual(others, {"agentbox"})
+        self.assertNotIn("agentbox-hub", others)
+
+    def test_takes_the_live_channel_image_like_k3s2s_live_overlay(self):
+        comps = yaml.safe_load((HUB / "kustomization.yaml").read_text())["components"]
+        self.assertEqual(comps, ["../components/image-live"])
+        self.assertEqual(self.c["image"], statefulset(build(LIVE))["spec"]["template"]["spec"]["containers"][0]["image"])
+
+    # -- no collision --------------------------------------------------------------------
+    def test_everything_is_namespaced_in_agentbox_hub_and_nothing_cluster_scoped(self):
+        self.assertTrue(self.objs)
+        for o in self.objs:
+            key = (o["kind"], o["metadata"]["name"])
+            self.assertEqual(o["metadata"].get("namespace"), HUB_NAMESPACE, key)
+            self.assertNotIn(o["kind"], CLUSTER_SCOPED, key)
+
+    def test_reuses_the_live_priority_class_and_adds_no_reader_or_xfs_volume(self):
+        self.assertEqual(self.pod["priorityClassName"], "agentbox")  # the platform's, section 2 of the handoff
+        names = {o["metadata"]["name"] for o in self.objs}
+        self.assertFalse({"agentbox-reader", "agentbox-reader-kubeconfig", "agentbox-ssh-pc"} & names)
+        self.assertEqual(self.pod["automountServiceAccountToken"], False)
+        self.assertNotIn("serviceAccountName", self.pod)
+        self.assertNotIn("PrometheusRule", {o["kind"] for o in self.objs})
+        (vct,) = self.sts["spec"]["volumeClaimTemplates"]
+        self.assertEqual(vct["spec"]["storageClassName"], "local-path")  # agentbox-xfs has one PV, the live pod's
+        self.assertNotIn("hostPath", yaml.safe_dump(self.pod))
+
+    def test_the_live_overlays_do_not_know_about_it(self):
+        # The hub is an overlay of its own over an untouched base; nothing the live, lab
+        # or prod overlays render may name it (RenderParity holds the live one to today's).
+        for overlay in (LIVE, LAB, PROD):
+            self.assertNotIn("agentbox-hub", yaml.safe_dump(build(overlay)), overlay)
+            self.assertNotIn("agentbox-hub", (overlay / "kustomization.yaml").read_text())
+        for f in (BASE / "kustomization.yaml", *(p for p in BASE.glob("*.yaml"))):
+            self.assertNotIn("agentbox-hub", f.read_text(), f.name)
+
+    # -- the satellite -----------------------------------------------------------------------
+    def test_satellite_env(self):
+        env = {k: v.get("value") for k, v in self.env.items()}
+        self.assertEqual(env["TETHER_HUB_URL"], "https://tetherd-hub.apj.dev")
+        self.assertEqual(env["TETHER_HUB_SECRET_FILE"], "/run/secrets/agentbox/tether-hub/secret")
+        self.assertEqual(env["TETHER_HUB_SESSIONS"], "true")
+        self.assertRegex(env["TETHER_SATELLITE_NAME"], SATELLITE_NAME)
+        self.assertEqual(env["TETHER_SATELLITE_NAME"].split(".")[0], "agentbox-hub")
+
+    def test_never_both_hub_and_satellite(self):
+        # entrypoint.sh lets TETHER_SATELLITES win, and tetherd refuses both; multi-tenancy
+        # makes a hub and the entrypoint drops it beside a satellite. None may be set.
+        for name in ("TETHER_SATELLITES", "TETHER_TENANCY", "TETHER_COMPUTERS_DIR", "TETHER_SEAL_KEY_FILE",
+                     "TETHER_SATELLITE_OWNERS"):
+            self.assertNotIn(name, self.env)
+
+    def test_no_hub_only_settings_reach_the_satellite(self):
+        gone = ("TETHER_PROXY_", "TETHER_APP_", "TETHER_TSF", "TETHER_SUGGEST_", "TETHER_JEV_",
+                "TETHER_LITELLM_", "TETHER_INGRESS_", "TETHER_ARENA", "TETHER_ALLOWED_USERS", "TETHER_WEBPUSH_KEY", "POD_IP")
+        for name in self.env:
+            self.assertFalse(name.startswith(gone), name)
+        self.assertEqual(self.env["AGENTBOX_SSHD"]["value"], "off")
+        self.assertEqual(self.env["AGENTBOX_NETBIRD"]["value"], "off")
+        self.assertEqual(self.env["AGENTBOX_LIFEOS"]["value"], "off")
+        # Web Push is tetherd's default notifier and it needs a subject to start.
+        self.assertEqual(self.env["TETHER_NOTIFY"]["value"], "webpush")
+        self.assertRegex(self.env["TETHER_WEBPUSH_SUBJECT"]["value"], r"^https://")
+
+    def test_hub_secret_is_an_optional_file_that_is_not_the_hmac_key(self):
+        vols = {v["name"]: v for v in self.pod["volumes"]}
+        mounts = {m["mountPath"]: m for m in self.c["volumeMounts"]}
+        mount = mounts["/run/secrets/agentbox/tether-hub"]
+        self.assertIs(mount["readOnly"], True)
+        vol = vols[mount["name"]]["secret"]
+        self.assertEqual(vol["secretName"], "agentbox-tether-hub-secret")
+        self.assertIs(vol["optional"], True)  # absent: a plain tetherd, never a partial set
+        self.assertEqual(vol["defaultMode"], 0o400)
+        self.assertEqual(vol["items"], [{"key": "secret", "path": "secret"}])
+        hmac_mount = "/run/secrets/agentbox/tether-hmac"
+        self.assertNotEqual(vols[mounts[hmac_mount]["name"]]["secret"]["secretName"], vol["secretName"])
+        self.assertNotEqual(hmac_mount, "/run/secrets/agentbox/tether-hub")
+
+    def test_no_listener(self):
+        self.assertNotIn("ports", self.c)
+        self.assertNotIn("readinessProbe", self.c)
+        self.assertNotIn("Service", {o["kind"] for o in self.objs})
+        names = {p["metadata"]["name"] for p in by_kind(self.objs, "NetworkPolicy")}
+        self.assertEqual(names, {"default-deny", "allow-dns", "agentbox-egress"})
+        self.assertNotIn("secret.reloader.stakater.com/reload", self.sts["metadata"].get("annotations", {}))
+        self.assertNotIn("tetherd-server-tls", yaml.safe_dump(self.pod))
+
+    def test_one_container_and_nothing_a_satellite_has_no_use_for(self):
+        self.assertEqual(self.c["name"], "agentbox")
+        self.assertNotIn("initContainers", self.pod)  # no tsf bench, no lifeos-user-push, no tether-mcp
+        text = yaml.safe_dump(self.objs)
+        for word in ("tether-mcp", "lifeos-user-push", "tsf-bench", "ssh-authorized-keys", "netbird", "litellm"):
+            self.assertNotIn(word, text, word)
+
+    # -- placement ------------------------------------------------------------------------------
+    def test_node_is_not_the_live_pod_nor_the_hubs_but_inside_the_allowlist(self):
+        self.assertEqual(self.pod["nodeSelector"], {"kubernetes.io/hostname": "lxc-k3s2-agent-a"})
+        self.assertNotIn(self.pod["nodeSelector"]["kubernetes.io/hostname"],
+                         {"lxc-k3s2-agent-b", "lxc-k3s2-agent-c"})  # the hub's, and agentbox-0's
+        terms = self.pod["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+        self.assertEqual(terms, [{"matchExpressions": [{"key": "homelab.apj.dev/critical-stateful",
+                                                        "operator": "In", "values": ["true"]}]}])
+
+    def test_fits_agent_a_beside_what_it_already_runs(self):
+        # kubectl describe node lxc-k3s2-agent-a, 2026-12-20: 13824Mi allocatable, 8462Mi
+        # requested, 8 CPU allocatable, 2465m requested. The live 8Gi request would not fit.
+        req = self.c["resources"]["requests"]
+        self.assertEqual(req, {"cpu": "250m", "memory": "3Gi"})
+        self.assertLessEqual(8462 + 3 * 1024, 13824)
+        self.assertEqual(self.c["resources"]["limits"], {"cpu": "2", "memory": "8Gi"})
+
+    # -- secrets ----------------------------------------------------------------------------------
+    def test_every_item_is_its_own_agentbox_hub_item(self):
+        items = {o["metadata"]["name"]: o["spec"]["itemPath"] for o in by_kind(self.objs, "OnePasswordItem")}
+        self.assertEqual(items, {n: f"vaults/HomeLab/items/{item}" for n, (item, _) in HUB_ITEMS.items()})
+        live = {o["spec"]["itemPath"] for o in by_kind(build(LIVE), "OnePasswordItem")}
+        self.assertFalse(live & set(items.values()))  # not one item shared with the live instance
+        for path in items.values():
+            self.assertTrue(path.startswith("vaults/HomeLab/items/agentbox-hub-"), path)
+
+    def test_every_mounted_secret_has_its_item_and_optionality_as_documented(self):
+        items = {o["metadata"]["name"] for o in by_kind(self.objs, "OnePasswordItem")}
+        for v in self.pod["volumes"]:
+            if "secret" in v:
+                name = v["secret"]["secretName"]
+                self.assertIn(name, items, v["name"])
+                self.assertEqual(v["secret"].get("optional", False), HUB_ITEMS[name][1], name)
+        self.assertEqual([s["name"] for s in self.pod["imagePullSecrets"]], ["agentbox-registry-pull"])
+
+    def test_no_secret_reaches_the_environment(self):
+        for name, e in self.env.items():
+            self.assertNotIn("valueFrom", e, name)  # not even the downward API: POD_IP went with the listener
+
+    def test_readme_and_handoff_list_every_item(self):
+        readme = (DEPLOY / "README.md").read_text()
+        handoff = HANDOFF.read_text()
+        for item, _ in HUB_ITEMS.values():
+            self.assertIn(f"`{item}`", readme, item)
+            self.assertIn(f"`{item}`", handoff, item)
+        for text in (readme, handoff):
+            self.assertIn("agentbox-hub", text)
+            self.assertIn("TETHER_SATELLITE_NAME", text)
+        # The handoff says plainly that no cluster-scoped object is new but the Namespace.
+        self.assertIn("no new ones, besides the Namespace", handoff)
+        for tail in ("flux_path: ./deploy/flux/k3s2/hub", "tenant:    agentbox-hub"):
+            self.assertIn(tail, handoff)
+
+    # -- containment -----------------------------------------------------------------------------------
+    def test_egress_is_a_subset_of_k3s2s_and_never_the_vip(self):
+        base = {p["metadata"]["name"]: p for p in by_kind(build(LIVE), "NetworkPolicy")}
+        hub = {p["metadata"]["name"]: p for p in by_kind(self.objs, "NetworkPolicy")}
+        for name in ("default-deny", "allow-dns"):
+            self.assertEqual(hub[name]["spec"], base[name]["spec"], name)
+        rules = hub["agentbox-egress"]["spec"]["egress"]
+        want = base["agentbox-egress"]["spec"]["egress"]
+        for rule in rules:
+            self.assertIn(rule, want)  # no peer or port k3s2's own policy does not already admit
+            for peer in rule["to"]:
+                if "ipBlock" in peer:
+                    self.assertNotIn("except", peer["ipBlock"])
+                    self.assertNotEqual(peer["ipBlock"]["cidr"], "0.0.0.0/0")
+                    self.assertFalse(peer["ipBlock"]["cidr"].startswith("192.168."), peer)  # a VIP never matches after DNAT
+        got = {(peer_ns(p), tuple(sorted(ports(r)))) for r in rules for p in r["to"] if peer_ns(p)}
+        # The hub (tetherd-hub.apj.dev, 192.168.10.20:443) and git.apj.dev are Traefik pods on 8443.
+        self.assertIn(("traefik", (("TCP", 8443),)), got)
+        self.assertIn(("forgejo", (("TCP", 2222),)), got)
+        self.assertNotIn(("traefik", (("TCP", 8444),)), got)  # Pocket ID and the NetBird relay: not needed
+        # Fewer destinations than the live pod: no Google APIs, Antigravity, Forgejo upstream, superlogical.
+        cidrs = {p["ipBlock"]["cidr"] for r in rules for p in r["to"] if "ipBlock" in p}
+        for cidr in ("172.217.0.0/16", "173.194.0.0/16", "192.178.0.0/15", "34.111.134.1/32",
+                     "188.40.16.47/32", "64.239.109.1/32"):
+            self.assertNotIn(cidr, cidrs)
+        self.assertIn("160.79.104.0/23", cidrs)  # Claude Code
 
 
 class ImagePins(unittest.TestCase):
