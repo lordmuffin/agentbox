@@ -1,0 +1,75 @@
+# agentbox-hub egress: what a coding satellite needs, and nothing else. Replaces the base's
+# k3s2 allowlist (JSON patch, the prod overlay's egress.yaml is the model). Every CIDR below
+# is one of the base's, with its resolved date and drift note in ../base/networkpolicy.yaml;
+# none is new, so when one drifts, update the base and copy it here (a test compares them).
+# default-deny and allow-dns stay as in base; ingress has no policy of its own because
+# nothing listens (the delete patches in kustomization.yaml), and default-deny closes it.
+#
+#   egress  Anthropic    160.79.104.0/23, 153.61.224.0/22 :443   Claude Code
+#   egress  Go modules   142.250.0.0/15, 172.253.0.0/16, 74.125.0.0/16 :443
+#   egress  npm          104.16.0.0/13 :443
+#   egress  GitHub       140.82.112.0/20, 143.55.64.0/20, 192.30.252.0/22,
+#                        185.199.108.0/22 :443   (clones, herdr plugins)
+#   egress  git.apj.dev AND tetherd-hub.apj.dev   traefik namespace pods :8443
+#   egress  git-ssh.apj.dev  forgejo namespace pods :2222
+#   egress  Loki         observability loki gateway pods :8080  (tetherd ships its audit
+#                        events there; the entrypoint cannot turn that off)
+#
+# THE HUB, tetherd-hub.apj.dev (192.168.10.20:443). Not a rule of its own, and not an
+# ipBlock for 192.168.10.20: kube-router matches AFTER kube-proxy's DNAT, so a rule that
+# names the LoadBalancer VIP or port 443 never matches (../base/networkpolicy.yaml header,
+# and tests/deploy Containment, which forbids it). The VIP is the same Traefik LB that serves
+# git.apj.dev; DNAT sends the connection to a Traefik pod on its websecure target port,
+# 8443, which is the traefik :8443 rule. Traefik routes by host, so that one rule admits the
+# federation stream and its POSTs to tetherd-hub.apj.dev as it already admits git.apj.dev
+# (and, as the base notes, every other hostname Traefik serves).
+# NOT carried over: Google APIs and Antigravity (gemini-cli), Forgejo upstream and
+# superlogical (Andrew's research reads), and traefik :8444 (Pocket ID for app sign-in and
+# the NetBird relay; this pod has neither).
+- op: replace
+  path: /spec/egress
+  value:
+    - to:
+        - ipBlock: {cidr: 160.79.104.0/23}
+        - ipBlock: {cidr: 153.61.224.0/22}
+      ports:
+        - {protocol: TCP, port: 443}
+    - to:
+        - ipBlock: {cidr: 142.250.0.0/15}
+        - ipBlock: {cidr: 172.253.0.0/16}
+        - ipBlock: {cidr: 74.125.0.0/16}
+      ports:
+        - {protocol: TCP, port: 443}
+    - to:
+        - ipBlock: {cidr: 104.16.0.0/13}
+      ports:
+        - {protocol: TCP, port: 443}
+    - to:
+        - ipBlock: {cidr: 140.82.112.0/20}
+        - ipBlock: {cidr: 143.55.64.0/20}
+        - ipBlock: {cidr: 192.30.252.0/22}
+        - ipBlock: {cidr: 185.199.108.0/22}
+      ports:
+        - {protocol: TCP, port: 443}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+      ports:
+        - {protocol: TCP, port: 8443}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: forgejo
+      ports:
+        - {protocol: TCP, port: 2222}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: loki
+              app.kubernetes.io/component: gateway
+      ports:
+        - {protocol: TCP, port: 8080}

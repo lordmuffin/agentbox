@@ -1,0 +1,23 @@
+# agentbox-hub: a second agentbox on k3s2, a satellite of the Tether hub, in its own
+# tenant and namespace `agentbox-hub` (homelab-gitops docs/flux-tenants.md). Applied by the
+# tenant entry flux-tenant in that namespace, from the branch the platform stub
+# clusters/k3s2/tenants/agentbox-hub.yaml names (deploy/PLATFORM-HANDOFF.md §Hub instance).
+#
+# Named agentbox-hub, never agentbox: this is a different instance from ../live/ and
+# ../lab/, whose Kustomization `agentbox` moves between channels without pruning. There is
+# no lab entry for the hub; it follows the live channel's image.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: agentbox-hub
+spec:
+  serviceAccountName: flux-tenant
+  interval: 10m0s
+  timeout: 5m0s
+  path: ./deploy/k8s/agentbox-hub
+  prune: true
+  # A leaf: nothing dependsOn it (homelab-gitops docs/flux-worker-budget.md).
+  wait: false
+  sourceRef:
+    kind: GitRepository
+    name: flux-tenant

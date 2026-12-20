@@ -334,3 +334,103 @@ Also before the prod stub:
   (the tether hub's keys, the Forgejo token, the lifeos-user push key). Two hubs sharing
   those keys at once is not something tetherd or the lifeos push were built for; decide
   whether k3s2 scales to 0 while prod runs, or which items prod gets, before both run.
+
+## Hub instance: agentbox-hub
+
+A second agentbox on k3s2, a **satellite of the multi-tenant Tether hub**
+(`https://tetherd-hub.apj.dev`, homelab-gitops `apps/services/tetherd-hub/`), in its own
+tenant and namespace beside the live one. The live instance (`agentbox`, namespace
+`agentbox`, hub of `tether.apj.dev`) and everything this file lists above are not touched:
+`tests/deploy` renders `agentbox`, `agentbox-lab` and `agentbox-prod` and fails if their
+output changes. The instance's objects and why each differs from the live one are in
+`deploy/README.md` §Hub instance; this section is only what the platform must provide.
+
+### The stub (one, k3s2 only)
+
+`clusters/k3s2/tenants/agentbox-hub.yaml`, listed in `clusters/k3s2/tenants/kustomization.yaml`,
+`tenant-agentbox-hub` under `leaves:` in `tests/tdd/flux_health_gate_allowlist.yaml`:
+
+```
+tenant:    agentbox-hub                      (= the namespace = the file name)
+cluster:   k3s2
+repo:      lordmuffin/agentbox
+branch:    deploy/live                       (the live channel's image, like k3s2's live overlay)
+flux_path: ./deploy/flux/k3s2/hub
+```
+
+(`pod_security_enforce: baseline` and `pod_security_warn: restricted` are fine here: the pod
+is non-root, drops every capability and has no hostPath. Leave them out to keep `privileged`.)
+
+The entry the stub makes is `agentbox-hub/flux-tenant`; the Kustomization this repo applies
+from `flux_path` is **`agentbox-hub`**, never `agentbox`, so it is a different object from the
+live instance's wherever the two are listed. `deploy/live` carries the hub overlay only
+after the release that follows this PR's merge (`deploy/README.md` §Release flow), so merge,
+bump `VERSION`, tag, then wire the stub; or point the stub at `deploy/lab` to take it at once.
+
+### Cluster-scoped objects: no new ones, besides the Namespace
+
+| Object | For the hub instance |
+|---|---|
+| Namespace `agentbox-hub` | made by the stub, with `homelab.apj.dev/tenant: agentbox-hub` |
+| PriorityClass `agentbox` | **reused**, already provided (section 2 above). The StatefulSet names it, the pod does not start without it. Nothing to add. |
+| ClusterRole and ClusterRoleBinding `agentbox-reader` | **not needed**: the hub overlay has no kubectl-readonly component. The existing binding names `agentbox/agentbox-reader` only, so nothing changes. Do not add a subject for this namespace. |
+| StorageClass `agentbox-xfs`, PV `agentbox-home-xfs` | **not used**: the home is a `local-path` claim (`agentbox-hub/values.yaml`). `agentbox-xfs` has one static PV, already bound to the live pod. |
+| Secret `agentbox-ssh-pc-token` | **not needed**: no PC ssh path in the hub instance (its ServiceAccount, Role and RoleBinding are deleted from the render). |
+
+So the platform has nothing cluster-scoped to author for this tenant. A tenant cannot make a
+core `Secret` (`flux_tenant_lint` rule `secret`), and this one does not: every secret below
+arrives through a `OnePasswordItem` in the tenant, as the live instance's do.
+
+### Secrets: the 1Password items (HomeLab vault) the namespace needs
+
+Each is its own item, prefixed `agentbox-hub-`; none is shared with the live instance (the
+overlay patches every `itemPath`; a test fails on any item the live render also reads).
+**Items are not created here.** The Kubernetes Secret each makes is named as in the live
+namespace, in the namespace `agentbox-hub`.
+
+| 1Password item (field) | Becomes Secret | Required | New value, or may it reuse the live one's? |
+|---|---|---|---|
+| `agentbox-hub-tether-hmac` (`key`) | `agentbox-tether-hmac` | **yes** (volume not optional; no key, no tetherd) | **new**: `openssl rand -hex 32`. Never the live key: it signs approval decisions. |
+| `agentbox-hub-tether-hub-secret` (`secret`) | `agentbox-tether-hub-secret` | no (without it tetherd runs as a plain, non-satellite tetherd) | **new**: `openssl rand -hex 32`, at least 32 bytes, not the HMAC key. The hub holds the same value (the Computer's secret from the hub's PWA, or the hub's `TETHER_SATELLITES` entry: task C). |
+| `agentbox-hub-registry-pull` (`.dockerconfigjson`) | `agentbox-registry-pull` | **yes** (else ImagePullBackOff) | **may copy the value** of `agentbox-registry-pull` (a `read:package` token, nothing else), but make it its own item so it can be revoked alone. |
+| `agentbox-hub-forgejo-token` (`token`) | `agentbox-forgejo-token` | **yes** (volume not optional) | **new token recommended**, scoped to what this satellite's agents may do; the live one is `lordmuffin`'s. Reusing it works. |
+| `agentbox-hub-git-ssh` (`private-key`) | `agentbox-git-ssh` | no | **new SSH key**; its public half is added in Forgejo. Reusing the live key makes the two pods one identity. |
+| `agentbox-hub-anthropic-api-key` (`credential`) | `agentbox-anthropic-api-key` | no | **new or none**: with it Claude Code bills the API; without it the pod uses a subscription login made once inside the pod (`claude login`, stored on the home volume). That login is its own, so decide whose account. |
+
+Not needed, so no item (the live instance has them): `agentbox-tether-app-session`,
+`agentbox-tether-seal`, `agentbox-tether-vapid`, `agentbox-tether-ingress`,
+`agentbox-tether-satellite-andrew-gamingpc` (hub-only); `LiteLLM Proxy Key - agentbox`
+(suggestions, Jev and the TSF classifier belong to the tetherd that serves the PWA, so no
+`litellm-proxy-keys` entry either); `NetBird Setup Key - agentbox` (see below);
+`agentbox-lifeos-user-push` (Andrew's backup push); the op service account (no `tetherd
+secret` requests on a satellite; the base has no volume for it).
+
+**NetBird**: not joined (`AGENTBOX_NETBIRD=off`). The live pod's NetBird setup key puts its
+peer `agentbox` in group `prod-k3s-agentbox`, which reaches the prod cluster; a satellite
+other people's agents run in should not. If it ever needs the overlay: a **new** reusable key
+in the NetBird dashboard, an own item `agentbox-hub-netbird-setup-key`, `NB_HOSTNAME=agentbox-hub`
+(the default peer name, `agentbox`, would collide with the live peer), its own auto-group, and
+traefik `:8444` egress.
+
+### Also on the platform side
+
+- **Flux credentials** (`docs/flux-tenants.md` §Credentials): the 1Password items
+  `flux-tenant-agentbox-hub-deploy-key` (a read-only deploy key on `lordmuffin/agentbox`)
+  and `flux-tenant-agentbox-hub-commit-status`.
+- **The hub accepts the satellite.** A satellite dials out through Traefik (the hub's
+  `tetherd-hub-ingress` already admits Traefik on 7443). The hub needs the matching secret
+  and name: either a Computer added in its PWA (wire name `agentbox-hub.<tenant id>`, whose
+  secret the hub keeps in its `--computers-dir`, an `emptyDir` today, so it is lost at a hub
+  restart: make that directory persistent first) or an entry
+  `agentbox-hub=<file of agentbox-hub-tether-hub-secret>` in the hub's `TETHER_SATELLITES`
+  (plain name, operator tenant). The overlay says `TETHER_SATELLITE_NAME=agentbox-hub`;
+  for the first form change that one value to the wire name the sheet shows
+  (`agentbox-hub/satellite.yaml`).
+- **Velero** covers a namespace by name or label; check `agentbox-hub` is in or out on
+  purpose (the home claim is `local-path`, so no `agentbox-xfs` cutover applies to it).
+- **Nothing to reflect**: no `tetherd-server-tls`, so `traefik-tether-mtls`'s namespace list
+  does not name `agentbox-hub`. **Nothing for Prometheus**: the alerts component is not in
+  this overlay.
+- `kubectl` read-only on k3s2 (2026-12-20): `lxc-k3s2-agent-a` is `critical-stateful`, 4%
+  CPU used, 30% CPU and 61% memory requested of 13824Mi allocatable. The pod requests 250m
+  and 3Gi, limits 2 and 8Gi.
