@@ -1,8 +1,10 @@
 name: Bump tether pin
 
-# Keeps the image on the newest tether release, with no hands. tether's release workflow
-# dispatches this one when it publishes a tag (see the dispatch call below); the daily cron
-# is the fallback if that call is ever missed.
+# Keeps the image on the newest tether release, with no hands. It runs twice a day, from the
+# cron below (12:17 and 18:17 UTC: 6:17 AM and 12:17 PM in Chicago in winter, an hour later
+# in summer). Nothing in tether dispatches it; a dispatch by hand (Run workflow) also works.
+# Set the Actions variable TETHER_TRAIN=hold to pause the scheduled run (unset or any other
+# value: not held). A dispatch by hand still runs while held.
 #
 #   1. resolves the newest tether release to its full commit SHA,
 #   2. if Dockerfile's TETHER_REF already is that SHA, stops,
@@ -17,7 +19,7 @@ name: Bump tether pin
 #      hand-made bump (raise VERSION in a PR, merge it) needs no hand tag either
 #      (deploy/README.md §Release flow). A push that leaves VERSION alone or lowers it is not.
 #
-# From tether's release workflow, after the release is published:
+# A dispatch call, for a hand or a script (tether's release workflow does not make it):
 #   curl -fsS -X POST -H "Authorization: token $AGENTBOX_BUMP_TOKEN" \
 #     -H 'Content-Type: application/json' -d '{"ref":"main","inputs":{"tag":"'"$TAG"'"}}' \
 #     https://git.apj.dev/api/v1/repos/lordmuffin/agentbox/actions/workflows/bump-tether.yml/dispatches
@@ -36,7 +38,7 @@ on:
         description: "tether release tag, e.g. v1.2.5 (empty: the latest release)"
         required: false
   schedule:
-    - cron: '17 */6 * * *'
+    - cron: '17 12,18 * * *'
   push:
     branches: [main]
     paths: [VERSION]
@@ -93,8 +95,12 @@ jobs:
 
       - name: Skip when already pinned
         id: need
+        env:
+          EVENT: ${{ github.event_name }}
+          TRAIN: ${{ vars.TETHER_TRAIN }}
         run: |
           set -euo pipefail
+          if [ "$EVENT" = schedule ] && [ "$TRAIN" = hold ]; then echo "Held: TETHER_TRAIN=hold"; echo "bump=no" >> "$GITHUB_OUTPUT"; exit 0; fi
           if grep -q "^ARG TETHER_REF=${{ steps.rel.outputs.sha }}\$" Dockerfile; then
             echo "Already on ${{ steps.rel.outputs.tag }}"; echo "bump=no" >> "$GITHUB_OUTPUT"
           else
