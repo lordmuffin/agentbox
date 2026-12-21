@@ -1466,6 +1466,7 @@ class HubInstance(unittest.TestCase):
         self.assertEqual(self.env["AGENTBOX_SSHD"]["value"], "off")
         self.assertEqual(self.env["AGENTBOX_NETBIRD"]["value"], "off")
         self.assertEqual(self.env["AGENTBOX_LIFEOS"]["value"], "off")
+        self.assertEqual(self.env["AGENTBOX_TETHER_MCP"]["value"], "1")
         # Web Push is tetherd's default notifier and it needs a subject to start.
         self.assertEqual(self.env["TETHER_NOTIFY"]["value"], "webpush")
         self.assertRegex(self.env["TETHER_WEBPUSH_SUBJECT"]["value"], r"^https://")
