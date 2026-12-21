@@ -63,6 +63,11 @@ spec:
             # Andrew's LifeOS services, were any installed on this home volume.
             - name: AGENTBOX_LIFEOS
               value: "off"
+            # --- on here -----------------------------------------------------------
+            # Registers `tetherd mcp` with claude as "tether". The image already defaults
+            # to 1 (entrypoint.sh); set explicitly so the hub's pod spec states it.
+            - name: AGENTBOX_TETHER_MCP
+              value: "1"
             # --- hub-only settings, gone -------------------------------------------
             - name: TETHER_TENANCY
               $patch: delete
