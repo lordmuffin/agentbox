@@ -68,7 +68,7 @@ domain). Sized 250m/3Gi requested, 2 CPU/8Gi limit, because agent-a has 13.8Gi a
 | proxy listener (`TETHER_PROXY_*`, port 7443, readiness probe, Service, ingress policy, `tetherd-server-tls` volume and Reloader annotation, `POD_IP`) | the satellite dials out, the hub reaches it over that stream |
 | `TETHER_TENANCY=multi`, seal key, app sign-in (`TETHER_APP_*`, session key), `TETHER_ALLOWED_USERS`, VAPID key | hub-only; a satellite is never multi and the hub signs people in and pushes |
 | `TETHER_SATELLITES` and the `andrew-gamingpc` item | a tetherd is never both hub and satellite; this is the hub's list |
-| TSF (`TETHER_TSF*`, ingress secret, the bench init container) and `TETHER_ARENA` | the ticket pipeline is the hub's; the arena is Andrew's experiment. The entrypoint registers `tetherd mcp` with Claude only with the arena, so this pod has no `tether` MCP server until that is decoupled |
+| TSF (`TETHER_TSF*`, ingress secret, the bench init container) and `TETHER_ARENA` | the ticket pipeline is the hub's; the arena is Andrew's experiment. The `tether` MCP server (`tetherd mcp`) is no longer tied to the arena: the entrypoint registers it whenever tetherd starts, so this pod has it |
 | suggestions, Jev, `TETHER_LITELLM_URL` and the litellm key | features of the tetherd that serves the PWA |
 | sshd, the authorized-keys ConfigMap, `agentbox-ssh-pc` ServiceAccount/Role/RoleBinding | no PC ssh path |
 | NetBird and its key | puts the pod on the prod overlay network; not wanted for a satellite |

@@ -39,7 +39,9 @@ The pod has no display and no user namespaces, so Chromium always runs headless 
 
 - **Claude Code MCP.** At start the entrypoint registers a `playwright` MCP server (user scope):
   the agent navigates, clicks, types, reads the page's accessibility tree and takes screenshots
-  with the `mcp__playwright__*` tools. `AGENTBOX_BROWSER_MCP=0` turns that off.
+  with the `mcp__playwright__*` tools. `AGENTBOX_BROWSER_MCP=0` turns that off. It registers a
+  `tether` server (`tetherd mcp`: sessions, worktrees, diffs, approvals) the same way whenever
+  tetherd starts, arena or not; `AGENTBOX_TETHER_MCP=0` turns that off.
 - **`agentbox-browser`**, for the shell and for scripts:
 
       agentbox-browser check                                   # the install works

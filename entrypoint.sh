@@ -181,8 +181,9 @@
 #                             TETHER_TSF_ALLOW_PR (logged). The other TETHER_TSF_* pass through.
 #   TETHER_ARENA, TETHER_ARENA_REPO  the multi-agent arena (tether docs/arena.md; unset: off).
 #                             The repo defaults to git/arena-scratch under $HOME and is created
-#                             with one empty commit if missing; `tetherd mcp` is registered with
-#                             claude as "tether". The other TETHER_ARENA_* pass through.
+#                             with one empty commit if missing. The other TETHER_ARENA_* pass through.
+#   AGENTBOX_TETHER_MCP       0 skips registering `tetherd mcp` with claude as "tether" (default 1;
+#                             it is registered whenever tetherd starts, arena or not).
 #   AGENTBOX_BROWSER_MCP      0 skips registering the Playwright MCP server with claude (default 1).
 #   AGENTBOX_BROWSER_IGNORE_HTTPS_ERRORS  1: the MCP server and `agentbox-browser` accept
 #                             certificates from a private CA (Chromium doesn't read the system store).
@@ -624,14 +625,25 @@ arena_setup() {
       unset TETHER_ARENA TETHER_ARENA_REPO; return 0
     fi
   fi
-  if command -v claude >/dev/null 2>&1; then
-    claude mcp remove --scope user tether >/dev/null 2>&1 || true
-    claude mcp add --scope user tether -- tetherd mcp >/dev/null 2>&1 \
-      || log "tetherd arena: WARNING could not register tetherd mcp with claude"
-  else
-    log "tetherd arena: claude not installed; tetherd mcp not registered"
-  fi
   log "tetherd arena on (repo $TETHER_ARENA_REPO)"
+}
+
+# Registers `tetherd mcp` with Claude Code (user scope, in ~/.claude.json on the PVC) as
+# "tether", so agents have tetherd's tools (sessions, worktrees, diffs, approvals; tether
+# docs/agent-tools.md). It does not need the arena: that only adds the arena_* tools. Runs
+# whenever tetherd starts, so a satellite has it too. Idempotent, never fatal, and
+# AGENTBOX_TETHER_MCP=0 turns it off.
+tether_mcp_setup() {
+  [[ ${AGENTBOX_TETHER_MCP:-1} == 0 ]] && { log "tetherd mcp: registration off"; return 0; }
+  if ! command -v claude >/dev/null 2>&1; then
+    log "tetherd mcp: claude not installed; not registered"; return 0
+  fi
+  claude mcp remove --scope user tether >/dev/null 2>&1 || true
+  if claude mcp add --scope user tether -- tetherd mcp >/dev/null 2>&1; then
+    log "tetherd mcp: registered for claude"
+  else
+    log "tetherd mcp: WARNING could not register tetherd mcp with claude"
+  fi
 }
 
 start_tetherd() {
@@ -644,6 +656,7 @@ start_tetherd() {
   multi_tenancy
   tsf_secrets
   arena_setup
+  tether_mcp_setup
   # Web Push's VAPID key. The mounted secret is 0400/0440, so it gets a private copy.
   if vapid=$(private_copy "$AGENTBOX_VAPID_KEY_FILE" vapid.key); then
     export TETHER_WEBPUSH_KEY=$vapid

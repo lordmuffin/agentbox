@@ -466,7 +466,40 @@ class ArenaShell(unittest.TestCase):
         start = ENTRYPOINT.read_text().split("start_tetherd() {", 1)[1].split("\n}\n", 1)[0]
         self.assertLess(start.index("arena_setup"), start.index("tetherd serve"))
 
-    def test_creates_the_default_scratch_repo_and_registers_tetherd_mcp(self):
+    def test_start_tetherd_registers_the_mcp_server_arena_or_not(self):
+        start = ENTRYPOINT.read_text().split("start_tetherd() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(start.index("tether_mcp_setup"), start.index("tetherd serve"))
+        # Not inside the arena's own gate: a satellite has no arena and still needs the tools.
+        arena = ENTRYPOINT.read_text().split("arena_setup() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotIn("mcp add", arena)
+
+    def run_mcp(self, **env):
+        base = {"PATH": f"{self.bin}:{os.environ['PATH']}", "HOME": str(self.tmp)}
+        p = subprocess.run(["bash", "-c", 'source "$1" && tether_mcp_setup', "bash", str(ENTRYPOINT)],
+                           env={**base, **env}, capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stderr, "")
+        logs = [l for l in p.stdout.splitlines() if l.startswith("agentbox: ")]
+        calls = self.calls.read_text().splitlines() if self.calls.exists() else []
+        return logs, calls
+
+    def test_registers_tetherd_mcp_without_the_arena(self):
+        logs, calls = self.run_mcp()  # TETHER_ARENA unset, as on a satellite
+        self.assertEqual(calls, ["mcp remove --scope user tether", "mcp add --scope user tether -- tetherd mcp"])
+        self.assertEqual(logs, ["agentbox: tetherd mcp: registered for claude"])
+
+    def test_tether_mcp_can_be_turned_off(self):
+        logs, calls = self.run_mcp(AGENTBOX_TETHER_MCP="0")
+        self.assertEqual(calls, [])
+        self.assertEqual(logs, ["agentbox: tetherd mcp: registration off"])
+
+    def test_tether_mcp_without_claude_is_skipped_not_fatal(self):
+        (self.bin / "claude").unlink()
+        logs, calls = self.run_mcp(PATH=f"{self.bin}:/usr/bin:/bin")
+        self.assertEqual(calls, [])
+        self.assertEqual(logs, ["agentbox: tetherd mcp: claude not installed; not registered"])
+
+    def test_creates_the_default_scratch_repo(self):
         logs, out, calls = self.run_arena(TETHER_ARENA="true")
         repo = self.tmp / "git" / "arena-scratch"
         self.assertEqual(out, {"TETHER_ARENA": "true", "TETHER_ARENA_REPO": "git/arena-scratch"})
@@ -474,7 +507,7 @@ class ArenaShell(unittest.TestCase):
         head = subprocess.run(["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"],
                               capture_output=True, text=True, check=True).stdout.strip()
         self.assertEqual(head, "main")
-        self.assertEqual(calls, ["mcp remove --scope user tether", "mcp add --scope user tether -- tetherd mcp"])
+        self.assertEqual(calls, [])  # the MCP server is tether_mcp_setup's, not the arena's
         self.assertEqual(logs, [f"agentbox: tetherd arena: created {repo}",
                                 "agentbox: tetherd arena on (repo git/arena-scratch)"])
         # A second start keeps the repo as it is.
