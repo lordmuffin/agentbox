@@ -1334,6 +1334,39 @@ class WorkflowEfficiency(unittest.TestCase):
             self.assertIn(needle, script)
         self.assertNotIn("tether: pin ", script)
 
+    def test_the_pin_check_runs_twice_a_day(self):
+        # 12:17 and 18:17 UTC: 6:17 AM and 12:17 PM in Chicago in winter (an hour later in summer).
+        path = next(p for p in FORGEJO_WORKFLOWS if p.name == "bump-tether.yml")
+        wf = yaml.safe_load(path.read_text())
+        self.assertEqual(wf[True]["schedule"], [{"cron": "17 12,18 * * *"}])
+
+    def test_the_hold_variable_stops_only_the_scheduled_run(self):
+        path = next(p for p in FORGEJO_WORKFLOWS if p.name == "bump-tether.yml")
+        wf = yaml.safe_load(path.read_text())
+        step = next(s for s in wf["jobs"]["bump"]["steps"] if s.get("name") == "Skip when already pinned")
+        self.assertEqual(step["env"]["EVENT"], "${{ github.event_name }}")
+        self.assertEqual(step["env"]["TRAIN"], "${{ vars.TETHER_TRAIN }}")
+        # Run the step's own script; the pin expressions stand in for a release not yet pinned.
+        script = step["run"].replace("${{ steps.rel.outputs.sha }}", "f" * 40).replace(
+            "${{ steps.rel.outputs.tag }}", "v9.9.9")
+        self.assertNotIn("${{", script)
+
+        def run(event, train):
+            with tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "out"
+                out.touch()
+                (Path(tmp) / "Dockerfile").write_text("ARG TETHER_REF=" + "0" * 40 + "\n")
+                env = {k: v for k, v in os.environ.items() if k not in ("EVENT", "TRAIN")}
+                env.update(EVENT=event, TRAIN=train, GITHUB_OUTPUT=str(out))
+                res = subprocess.run(["bash", "-c", script], cwd=tmp, env=env, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                return out.read_text().split()
+
+        self.assertEqual(run("schedule", "hold"), ["bump=no"])
+        self.assertEqual(run("workflow_dispatch", "hold"), ["bump=yes"])
+        self.assertEqual(run("schedule", ""), ["bump=yes"])
+        self.assertEqual(run("schedule", "go"), ["bump=yes"])
+
     def test_every_job_has_a_timeout(self):
         self.assertTrue(FORGEJO_WORKFLOWS)
         for path in FORGEJO_WORKFLOWS:
