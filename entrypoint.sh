@@ -6,6 +6,10 @@
 #   0. Prune herdr's saved agent bindings, so the restore cannot OOM the container
 #      (prune_sessions.py; keeps $AGENTBOX_MAX_LIVE_AGENTS in-progress plans and
 #      $AGENTBOX_MAX_ADHOC_AGENTS recently active ad-hoc sessions).
+#   0a. Claude hooks (README §Claude hooks), before herdr restores any agent: merges
+#      tetherd's hooks (claude-hooks.json) into ~/.claude/settings.json, so every session
+#      is recorded; off with AGENTBOX_CLAUDE_HOOKS=off. Every line is
+#      "agentbox: claude-hooks". Never stops the harness.
 #   1. `herdr server` headless, under setsid (saved SSH machines need a detached
 #      daemon); wait until `herdr status` says running.
 #   2. tetherd, configured entirely through TETHER_* env vars that hold URLs and
@@ -119,6 +123,12 @@
 #                             keys and entries are kept; stale mcp__forgejo__ entries are dropped; a
 #                             settings.json that does not parse is left alone). Otherwise a
 #                             registration this script made is removed. Never logs the token.
+#   AGENTBOX_CLAUDE_HOOKS     off: ~/.claude/settings.json's hooks are left alone (default on).
+#   AGENTBOX_CLAUDE_HOOKS_FILE  the hooks block to merge (/opt/agentbox/claude-hooks.json, tether
+#                             docs/hooks.md "Sample settings.json hooks block"). Each of its events with
+#                             no `tetherd hook` command in settings.json gets the block's entry
+#                             appended; an event that already has one is left as it is, as are other
+#                             keys and hooks. A settings.json that does not parse is left alone (logged).
 #   NB_SETUP_KEY_FILE         NetBird setup key (/run/secrets/agentbox/netbird/setup-key, the Secret
 #                             agentbox-netbird-setup-key from 1Password). NB_SETUP_KEY holds it
 #                             inline instead; this script drops it from its own environment at the
@@ -214,6 +224,8 @@ AGENTBOX_FORGEJO_MCP=${AGENTBOX_FORGEJO_MCP:-on}
 AGENTBOX_FORGEJO_MCP_TOKEN_FILE=${AGENTBOX_FORGEJO_MCP_TOKEN_FILE:-/run/secrets/agentbox/forgejo-mcp-token/token}
 AGENTBOX_FORGEJO_MCP_COMMAND=${AGENTBOX_FORGEJO_MCP_COMMAND:-/usr/local/bin/forgejo-mcp-agentbox}
 AGENTBOX_FORGEJO_MCP_READ_TOOLS=${AGENTBOX_FORGEJO_MCP_READ_TOOLS:-$AGENTBOX_LIB/forgejo-mcp-read-tools.txt}
+AGENTBOX_CLAUDE_HOOKS=${AGENTBOX_CLAUDE_HOOKS:-on}
+AGENTBOX_CLAUDE_HOOKS_FILE=${AGENTBOX_CLAUDE_HOOKS_FILE:-$AGENTBOX_LIB/claude-hooks.json}
 AGENTBOX_SSHD_CONFIG=${AGENTBOX_SSHD_CONFIG:-/etc/agentbox/sshd_config}
 AGENTBOX_SSHD_DIR=${AGENTBOX_SSHD_DIR:-$HOME/.config/agentbox/sshd}
 AGENTBOX_SSH_AUTHORIZED_KEYS=${AGENTBOX_SSH_AUTHORIZED_KEYS:-/etc/agentbox/ssh/authorized_keys}
@@ -265,6 +277,60 @@ prune_sessions() {
     return 0
   fi
   while IFS= read -r line; do [[ -n $line ]] && log "prune: $line"; done <<<"$out"
+}
+
+# --- 0a. claude hooks ----------------------------------------------------------------
+# tetherd learns about a Claude session only through these hooks. Without them it records
+# nothing: no inbox, no phone pushes, permission prompts stay in the terminal, and the hub's
+# sidebar has no status menu (Mark done, Archive) for this computer's agents. The home volume
+# outlives the image, so the merge runs on every start instead of once by hand. An event that
+# already has a `tetherd hook` command is kept as it is (a hand-tuned timeout or matcher
+# survives). With tetherd down the hook client falls through and Claude asks in the terminal
+# (tether docs/hooks.md), so the hooks are safe before tetherd starts. Never fatal.
+# shellcheck disable=SC2016  # the $ are jq's
+claude_hooks_jq='
+  def is_tetherd: (.command? // "") | strings | test("^\\s*(\\S*/)?tetherd(\\s|$)");
+  def has_tetherd: any(.[]? | (.hooks? // [])[]?; is_tetherd);
+  def missing($w): . as $s | [$w.hooks | keys_unsorted[] | select(. as $k | $s.hooks[$k] // [] | has_tetherd | not)];
+'
+
+setup_claude_hooks() {
+  if [[ $AGENTBOX_CLAUDE_HOOKS == off ]]; then
+    log "claude-hooks off"; return 0
+  fi
+  if ! command -v jq >/dev/null 2>&1; then
+    log "claude-hooks: jq not installed; skipped"; return 0
+  fi
+  local want=$AGENTBOX_CLAUDE_HOOKS_FILE settings=$HOME/.claude/settings.json missing tmp
+  if ! jq -e '(.hooks | type == "object") and (.hooks | all(.[]; type == "array"))' "$want" >/dev/null 2>&1; then
+    log "claude-hooks: WARNING no usable hooks block at $want; settings.json untouched"; return 0
+  fi
+  if [[ ! -e $settings ]]; then
+    if ! { mkdir -p "$HOME/.claude" && printf '{}\n' >"$settings"; }; then
+      log "claude-hooks: WARNING could not create $settings"; return 0
+    fi
+  fi
+  if ! jq -e 'type == "object" and ((.hooks // {}) | type == "object")
+              and ((.hooks // {}) | all(.[]; type == "array"))' "$settings" >/dev/null 2>&1; then
+    log "claude-hooks: WARNING $settings is not usable JSON; settings.json untouched"; return 0
+  fi
+  missing=$(jq -r --slurpfile w "$want" "$claude_hooks_jq"' missing($w[0]) | join(" ")' "$settings") || return 0
+  if [[ -z $missing ]]; then
+    log "claude-hooks: kept; every event has a tetherd hook"; return 0
+  fi
+  tmp=$(mktemp "$settings.XXXXXX") || return 0
+  if jq --slurpfile w "$want" "$claude_hooks_jq"'
+        reduce missing($w[0])[] as $k (.; .hooks[$k] = ((.hooks[$k] // []) + $w[0].hooks[$k]))' \
+        "$settings" >"$tmp"; then
+    chmod --reference="$settings" "$tmp" 2>/dev/null || true
+    if mv "$tmp" "$settings"; then
+      log "claude-hooks: added $missing"
+    else
+      rm -f "$tmp"; log "claude-hooks: WARNING could not replace $settings; settings.json untouched"
+    fi
+  else
+    rm -f "$tmp"; log "claude-hooks: WARNING merge failed; settings.json untouched"
+  fi
 }
 
 # --- 1. herdr ------------------------------------------------------------------------
@@ -989,6 +1055,7 @@ main() {
   nb_key=${NB_SETUP_KEY:-}
   unset NB_SETUP_KEY
   prune_sessions
+  setup_claude_hooks || true
   start_herdr || exit 1
   setup_git_ssh || true
   setup_forgejo_cli || true

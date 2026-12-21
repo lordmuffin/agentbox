@@ -337,6 +337,28 @@ from the worktrees under `~/git/wt`, set in `~/.config/LIFEOS/USER/CONDUIT/confi
 setup needs its packages installed with `bun install --ignore-scripts` in that directory
 first.
 
+## Claude hooks
+
+tetherd learns about a Claude session only through Claude Code's hooks. Without them it records
+nothing: no inbox entries, no phone pushes, permission prompts stay in the terminal, and the
+Tether hub's sidebar has no `⋯` status menu (Mark done, Archive) for this computer's agents.
+
+Right after pruning herdr's saved session, before herdr restores any agent, the entrypoint merges
+`claude-hooks.json` (tether `docs/hooks.md`, "Sample `settings.json` hooks block") into
+`~/.claude/settings.json` on every start:
+
+- An event with no `tetherd hook` command gets the block's entry, after any hooks it already has.
+- An event that already has one (shell or exec form, any path to `tetherd`) is left as it is, so
+  a hand-tuned timeout or matcher survives. To drop an event, set `AGENTBOX_CLAUDE_HOOKS=off`
+  and manage the file yourself.
+- Other keys and hooks are kept. A `settings.json` that does not parse is left alone (logged).
+- With tetherd down, the hook client prints nothing and Claude asks in the terminal, so the hooks
+  are safe before tetherd starts.
+
+Claude reads its hooks when a session starts, so sessions already running pick them up only after
+a restart. `kubectl exec -n agentbox agentbox-0 -- tetherd doctor` should then show `ok   claude
+hooks`. When tether's sample block changes, copy it to `claude-hooks.json` again.
+
 ## Forgejo MCP
 
 The image carries [forgejo-mcp](https://github.com/raohwork/forgejo-mcp) (0.0.7, sha256-checked
@@ -427,6 +449,8 @@ and the herd tabs; needs `jq`), `tests/test_prune_sessions.py` which restored ag
 bindings survive a prune, `tests/test_agentbox_pg.py` `agentbox-pg` against a fake `initdb`
 and `pg_ctl`, `tests/test_wrapper.py` the `forgejo-mcp-agentbox` wrapper and
 `tests/test_forgejo_mcp.py` the entrypoint's Forgejo MCP step (see [Forgejo MCP](#forgejo-mcp)),
+`tests/test_claude_hooks.py` its Claude hooks step and the shipped hooks block (see
+[Claude hooks](#claude-hooks); needs `jq`),
 `tests/test_op_token.py` its 1Password token step against a fake tetherd (see
 [1Password CLI](#1password-cli)), and
 `tests/test_image.py` holds the Dockerfile, entrypoint and workflows to their rules, and
