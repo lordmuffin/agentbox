@@ -1516,7 +1516,7 @@ class HubInstance(unittest.TestCase):
         req = self.c["resources"]["requests"]
         self.assertEqual(req, {"cpu": "250m", "memory": "3Gi"})
         self.assertLessEqual(8462 + 3 * 1024, 13824)
-        self.assertEqual(self.c["resources"]["limits"], {"cpu": "2", "memory": "8Gi"})
+        self.assertEqual(self.c["resources"]["limits"], {"cpu": "4", "memory": "10Gi"})
 
     # -- secrets ----------------------------------------------------------------------------------
     def test_every_item_is_its_own_agentbox_hub_item(self):

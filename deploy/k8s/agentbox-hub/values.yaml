@@ -25,8 +25,14 @@
 # Smaller than the live instance (500m/8Gi, limit 4/14Gi, which averaged 6.6Gi and peaked at
 # 13.7Gi with 15 parallel agent jobs). A satellite's own load is tetherd plus the agents
 # someone starts, and 3Gi requested leaves agent-a at 11.5Gi of 13.8Gi. The limit is what
-# an OOM kill hits; 8Gi is room for one normal agent session. NODE_OPTIONS and GOMAXPROCS
-# in the base stay (3Gi heap, 2 procs). Tune from `kubectl top pod -n agentbox-hub
+# an OOM kill hits. It was 2 CPU/8Gi, one normal agent session; raised to 4 CPU/10Gi with the
+# Claude Code 2.1.354 change (lordmuffin/tether#738). The requests stay: they are what the scheduler
+# fits, and the limit only bursts above them. The burst is not guaranteed: agent-a has
+# 13824Mi allocatable and 8462Mi requested, so a pod using its full 10Gi would leave the
+# node short unless the neighbours stay under their requests, and the kubelet would then
+# evict the pods furthest over their request. NODE_OPTIONS and
+# GOMAXPROCS in the base stay (3Gi heap, 2 procs), so 4 CPU is headroom for several
+# processes, not for one Go build. Tune from `kubectl top pod -n agentbox-hub
 # --containers` after a week; raising the request needs another node's headroom first.
 - op: replace
   path: /spec/template/spec/containers/0/resources
@@ -35,8 +41,8 @@
       cpu: 250m
       memory: 3Gi
     limits:
-      cpu: "2"
-      memory: 8Gi
+      cpu: "4"
+      memory: 10Gi
 
 # --- Storage ----------------------------------------------------------------------------
 # k3s2's default class, local-path. NOT agentbox-xfs: that class has one static PV
