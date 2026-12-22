@@ -433,4 +433,4 @@ traefik `:8444` egress.
   this overlay.
 - `kubectl` read-only on k3s2 (2026-12-20): `lxc-k3s2-agent-a` is `critical-stateful`, 4%
   CPU used, 30% CPU and 61% memory requested of 13824Mi allocatable. The pod requests 250m
-  and 3Gi, limits 2 and 8Gi.
+  and 3Gi, limits 4 and 10Gi (2 and 8Gi until the Claude Code 2.1.354 PR).

@@ -49,7 +49,7 @@ ClusterRole or binding** (no kubectl-readonly component), **no StorageClass or P
 
 **Where it runs.** `lxc-k3s2-agent-a` (pve2): critical-stateful, 4% CPU used. Not agent-c
 (pve, runs agentbox-0 at about four cores) and not agent-b (pve3, the hub's node and failure
-domain). Sized 250m/3Gi requested, 2 CPU/8Gi limit, because agent-a has 13.8Gi allocatable and
+domain). Sized 250m/3Gi requested, 4 CPU/10Gi limit, because agent-a has 13.8Gi allocatable and
 8.5Gi requested already. Home: 40Gi `local-path`.
 
 **What a satellite keeps and drops** (`k8s/agentbox-hub/`):
