@@ -401,7 +401,7 @@ Not needed, so no item (the live instance has them): `agentbox-tether-app-sessio
 `agentbox-tether-seal`, `agentbox-tether-vapid`, `agentbox-tether-ingress`,
 `agentbox-tether-satellite-andrew-gamingpc` (hub-only); `LiteLLM Proxy Key - agentbox`
 (suggestions, Jev and the TSF classifier belong to the tetherd that serves the PWA, so no
-`litellm-proxy-keys` entry either); `NetBird Setup Key - agentbox` (see below);
+`litellm-proxy-keys` entry either; `TETHER_LITELLM_URL` is set, without a key); `NetBird Setup Key - agentbox` (see below);
 `agentbox-lifeos-user-push` (Andrew's backup push); the op service account (no `tetherd
 secret` requests on a satellite; the base has no volume for it).
 

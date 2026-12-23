@@ -60,7 +60,10 @@ spec:
               value: "off"
             - name: AGENTBOX_NETBIRD
               value: "off"
-            # Andrew's LifeOS services, were any installed on this home volume.
+            # Only LifeOS's BACKGROUND JOBS (dashboard, activity capture, nightly model calls).
+            # LifeOS itself is installed here, as on every agentbox (entrypoint.sh
+            # install_lifeos), and every session has it. The jobs stay on agentbox-0 alone, so
+            # they neither run twice on one Claude login nor load this 4 CPU pod.
             - name: AGENTBOX_LIFEOS
               value: "off"
             # --- on here -----------------------------------------------------------
@@ -93,9 +96,9 @@ spec:
               $patch: delete
             # Suggestions, Jev and the TSF classifier all run on the lab litellm-proxy
             # with agentbox's own key; they are features of the tetherd that serves the PWA.
+            # TETHER_LITELLM_URL stays, as in base: it only offers "LiteLLM (local models)" in
+            # New session, Traefik :8443 reaches it, and no key comes with it.
             - name: TETHER_SUGGEST_URL
-              $patch: delete
-            - name: TETHER_LITELLM_URL
               $patch: delete
             - name: TETHER_SUGGEST_MODEL
               $patch: delete

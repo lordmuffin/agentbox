@@ -59,6 +59,9 @@ domain). Sized 250m/3Gi requested, 4 CPU/10Gi limit, because agent-a has 13.8Gi 
 | herdr, herd, Claude Code, the image | that is the coding satellite |
 | tetherd, as a satellite: `TETHER_HUB_URL`, `TETHER_HUB_SECRET_FILE`, `TETHER_SATELLITE_NAME`, `TETHER_HUB_SESSIONS=true` | the hub reaches this machine's sessions over the stream it dials out |
 | tether HMAC key | tetherd will not start without its own |
+| LifeOS, installed on the first start (README §LifeOS) | every session gets its `CLAUDE.md`, skills and hooks, as on agentbox-0 |
+| `TETHER_LITELLM_URL` | offers "LiteLLM (local models)" in New session; Traefik `:8443` reaches it. No key comes with it |
+| Gemini CLI and Antigravity | in the image; the egress list has the hosts they need |
 | git ssh key, known hosts, Forgejo token, registry pull | clone, push, `fj`, image pull |
 | optional Anthropic API key | otherwise a login made in the pod |
 | the PDB, the PriorityClass | a drain does not evict a turn mid-flight, as on the live instance |
@@ -69,16 +72,25 @@ domain). Sized 250m/3Gi requested, 4 CPU/10Gi limit, because agent-a has 13.8Gi 
 | `TETHER_TENANCY=multi`, seal key, app sign-in (`TETHER_APP_*`, session key), `TETHER_ALLOWED_USERS`, VAPID key | hub-only; a satellite is never multi and the hub signs people in and pushes |
 | `TETHER_SATELLITES` and the `andrew-gamingpc` item | a tetherd is never both hub and satellite; this is the hub's list |
 | TSF (`TETHER_TSF*`, ingress secret, the bench init container) and `TETHER_ARENA` | the ticket pipeline is the hub's; the arena is Andrew's experiment. The `tether` MCP server (`tetherd mcp`) is no longer tied to the arena: the entrypoint registers it whenever tetherd starts, so this pod has it |
-| suggestions, Jev, `TETHER_LITELLM_URL` and the litellm key | features of the tetherd that serves the PWA |
+| suggestions, Jev and the litellm key | features of the tetherd that serves the PWA |
 | sshd, the authorized-keys ConfigMap, `agentbox-ssh-pc` ServiceAccount/Role/RoleBinding | no PC ssh path |
 | NetBird and its key | puts the pod on the prod overlay network; not wanted for a satellite |
-| lifeos-user-push sidecar, `AGENTBOX_LIFEOS=off` | Andrew's own LifeOS backup |
+| lifeos-user-push sidecar | the backup of Andrew's LifeOS files is agentbox-0's job |
+| LifeOS's background jobs (`AGENTBOX_LIFEOS=off`): dashboard, activity capture, nightly model calls | they run on agentbox-0 alone, so not twice on one Claude login, and add no load to this 4 CPU pod |
 | kubectl-readonly and alerts components | no cluster read for this pod; the alerts are k3s2-live's |
 | the tether-mcp sidecar | this repo's base has none (the live pod's comes from the unmigrated homelab-gitops StatefulSet), so there was nothing to strip |
 
-**Egress** (`k8s/agentbox-hub/egress.yaml`): Anthropic, Go modules, npm, GitHub, Traefik
-`:8443` (git.apj.dev and tetherd-hub.apj.dev), Forgejo ssh `:2222`, Loki. Not the Google
-APIs, Antigravity, Forgejo upstream, superlogical or Traefik `:8444`. The hub's address
+**Left out on purpose.** An agent session should find the same setup here as on agentbox-0.
+These are access rights or jobs, not setup, so this machine does without them: the
+ticket-to-merge factory (TSF), the lifeos-user backup push, NetBird, sshd, read-only kubectl,
+the 1Password token (`tetherd secret`) and the exe.dev key. `HUB_WITHOUT` in
+`tests/deploy/test_agentbox.py` holds the full list, hub-only settings included, and a test
+fails when the overlay drops or turns off anything else.
+
+**Egress** (`k8s/agentbox-hub/egress.yaml`): Anthropic, Go modules, npm, GitHub, the Google
+APIs (Gemini CLI), Antigravity, Traefik `:8443` (git.apj.dev, tetherd-hub.apj.dev and
+litellm-proxy.lab.apj.dev), Forgejo ssh `:2222`, Loki. Not Forgejo upstream, superlogical or
+Traefik `:8444`. The hub's address
 192.168.10.20:443 is not a rule of its own: kube-router matches after DNAT, so the VIP never
 matches; the Traefik `:8443` rule is what admits it, as it does git.apj.dev.
 

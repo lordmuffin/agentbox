@@ -2,7 +2,7 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 # agentbox-hub: a second agentbox on k3s2, a SATELLITE of the multi-tenant Tether hub
 # (https://tetherd-hub.apj.dev, homelab-gitops apps/services/tetherd-hub/). Applied by
-# deploy/flux/k3s2/hub/. A coding satellite only: herdr, herd, Claude Code and a tetherd
+# deploy/flux/k3s2/hub/. A coding satellite only: herdr, herd, the agents and a tetherd
 # that dials OUT to the hub. It is its own Flux tenant in its own namespace, beside the live
 # instance (namespace agentbox), which none of this touches.
 #
