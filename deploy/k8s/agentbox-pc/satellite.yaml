@@ -1,0 +1,19 @@
+# agentbox-pc's own part of the pod, on top of ../components/satellite (strategic merge patch).
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: agentbox
+spec:
+  template:
+    spec:
+      containers:
+        - name: agentbox
+          env:
+            # The plain name the hub lists in its own TETHER_SATELLITES (homelab-gitops
+            # apps/services/tetherd-hub). It must match exactly or the hub refuses every request.
+            - name: TETHER_SATELLITE_NAME
+              value: agentbox-pc
+            # The claim is 15Gi (cache-pvc.yaml) and enforces nothing; the entrypoint's
+            # clean-up does, at each start. Its default, 20, is agentbox-hub's.
+            - name: AGENTBOX_CACHE_MAX_GB
+              value: "15"

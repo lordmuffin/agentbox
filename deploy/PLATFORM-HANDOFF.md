@@ -437,3 +437,62 @@ traefik `:8444` egress.
 - `kubectl` read-only on k3s2 (2026-12-20): `lxc-k3s2-agent-a` is `critical-stateful`, 4%
   CPU used, 30% CPU and 61% memory requested of 13824Mi allocatable. The pod requests 250m
   and 3Gi, limits 4 and 10Gi (2 and 8Gi until the Claude Code 2.1.354 PR).
+
+## PC instance: agentbox-pc
+
+A second coding satellite of the same hub, on Andrew's gaming PC (`andrew-gamingpc`). What it is and
+how it differs from agentbox-hub: `deploy/README.md` §PC instance. The platform's side is
+homelab-gitops `docs/agentbox.md` §Third instance (the bring-up, in order) and
+`docs/node-scheduling.md` §agentbox-pc on andrew-gamingpc (the exception to the critical-stateful
+allowlist; the node does not get that label).
+
+### The stub (k3s2 only)
+
+`clusters/k3s2/tenants/agentbox-pc.yaml`, suspended until the items, the deploy key and a release that
+carries `deploy/flux/k3s2/pc` exist:
+
+```
+tenant:    agentbox-pc                       (= the namespace = the file name)
+cluster:   k3s2
+repo:      lordmuffin/agentbox
+branch:    deploy/live                       (each release, when agentbox-hub takes it)
+flux_path: ./deploy/flux/k3s2/pc
+```
+
+The Kustomization applied from `flux_path` is **`agentbox-pc`**. Unsuspending the stub before
+`deploy/live` holds that directory only makes the entry fail; merging this repo's side alone starts
+nothing.
+
+**Nothing new is cluster-scoped besides the Namespace** `agentbox-pc`, which the stub makes: PriorityClass
+`agentbox` is reused, and there is no ClusterRole, StorageClass, PV or core Secret, as for
+agentbox-hub.
+
+### The 1Password items (HomeLab vault)
+
+None is made here and none is shared with another instance. Fields and values: `deploy/README.md`
+§PC instance.
+
+- For the pod, required: `agentbox-pc-tether-hmac`, `agentbox-pc-registry-pull`,
+  `agentbox-pc-forgejo-token`. `agentbox-pc-tether-hub-secret` is optional for the pod, but the hub
+  does not start without it.
+- For the pod, optional: `agentbox-pc-git-ssh`, `agentbox-pc-anthropic-api-key`.
+- For Flux: `flux-tenant-agentbox-pc-deploy-key` (a read-only deploy key on `lordmuffin/agentbox`)
+  and `flux-tenant-agentbox-pc-commit-status`.
+- None for Andrew's personal LifeOS files: this instance does not have them, so
+  `lifeos-user-readonly-deploy-key` stays agentbox-hub's.
+
+### The hub's side
+
+The hub lists `agentbox-pc=<file of agentbox-pc-tether-hub-secret>` in its `TETHER_SATELLITES` (plain
+name, operator tenant). The pod says `TETHER_SATELLITE_NAME=agentbox-pc`; the two must match.
+
+### What the node must know
+
+- Requests 2 CPU and 3Gi, limits 4 CPU and 6Gi, beside the Forgejo runners.
+- No `gaming` toleration: a restarted pod waits while Andrew plays, a running one stays.
+- The PodDisruptionBudget (`maxUnavailable: 0`) is there as on every agentbox, so a `kubectl drain` of
+  the PC waits for the pod to be deleted by hand.
+- Two `local-path` claims on its disk, `home-agentbox-0` (20Gi) and `agentbox-cache` (15Gi), sizes
+  nominal. The home is replaceable: sessions push often, and unpushed work, the Claude login and
+  transcripts are lost with the PC. `agentbox-cache` is annotated `prune: disabled`, so removing the
+  tenant leaves it to be deleted by hand; Velero skips the pod's `cache` volume.

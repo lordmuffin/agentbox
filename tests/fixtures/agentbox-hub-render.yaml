@@ -1,0 +1,595 @@
+# What deploy/k8s/agentbox-hub rendered before its shared half moved to components/satellite, to
+# prove the move changed nothing (tests/deploy HubInstance.test_the_render_is_the_saved_one). A
+# change to that render on purpose: replace what is below with the output of `kustomize build
+# deploy/k8s/agentbox-hub`, the agentbox image tag written as PIN.
+apiVersion: v1
+data:
+  known_hosts: |
+    git-ssh.apj.dev ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC0nuZ308hgufkjcEvLKp/KPnZ6SGOoTjpuRitMxNBEt8VY4pxR/AegKt3bPKHOyK78i+xppkl0YSb1UyyWehNl9lWR46014LCwux4hvR/9G38N4XDpaoSco4PnL5GOLa7Q4h8zZoJtwH3kbSJMM3HWsE7D9ch+tglxU5IeF/7ZU/0A6Qpnvc9MCxuBdqrrKnexYgAgokXSdm4agpxLQcqABq+0vSdX3fweFOq+YWvmL/s/YdBa85qbErVRP7jwgjEs/X1jUjt4CxBYTOe6SBYJuqEwuopXsL/vxKWv1d80Wev7fO3HQVFeEFAhGJhXgTnxK/M+OeDTbpW8c+fAVQR4KF8XrXbdifXjxjscDD6L/FQrZ+d7/JbazoShX+EUsVJxtoQXRFWTG2pEY6pliSVsDwySE3Cf90u47tMHdi2tqeegKesIuSCxyqSaIR8NdipKhv9tm53p9ex4FIyO/VwHlaVTme6TvqPceAX1AlD8rd774zXwXp2n8r7/fBV1U6EsNPls+VflEbqDEd2Cv2zb6DZnTXq+KhhuKvFgXT3XffXPIROo8lDC+TNwkZRaaFUtEf+56dY7tR1P1T8T6obkg48V+XFNsR6tNSQQoE4ClZkvOhBKgdidCpUxzuguJIE7jBBRj1mgZi8LTEpIId4CzbcY10WCjunr4zAu9sDimw==
+kind: ConfigMap
+metadata:
+  name: agentbox-git-ssh-known-hosts
+  namespace: agentbox-hub
+---
+apiVersion: v1
+data:
+  copy.sh: "#!/bin/sh\n# Makes ~/.config/LIFEOS/USER a copy of lordmuffin/lifeos-user's
+    main, once per pod start.\n#\n# Always exits 0: whatever goes wrong, the pod starts
+    with the files it has. Nothing here\n# is lost: a directory that is not our clone
+    is moved aside, and local changes are\n# committed to a branch hub-local-<date>-<time>
+    before main is reset (agentbox-0 pushes\n# hourly and LifeOS edits these files
+    here, so a fast-forward would soon stop working).\n# Never pushes. Logs counts
+    and commit ids, never a file name or git's own output.\nset -u\nUSER_DIR=${LIFEOS_USER_DIR:-/home/agent/.config/LIFEOS/USER}\nURL=${LIFEOS_USER_URL:-ssh://git@git-ssh.apj.dev/lordmuffin/lifeos-user.git}\nKEY_FILE=${KEY_FILE:-/run/secrets/agentbox/lifeos-user-readonly/key}\nKNOWN_HOSTS=${KNOWN_HOSTS:-/run/secrets/agentbox/git-ssh-known-hosts/known_hosts}\nRUNTIME_DIR=${RUNTIME_DIR:-/run/agentbox/lifeos-user-copy}\n#
+    What the entrypoint wrote into CONFIG/settings.user.json: \"<sha256 before> <sha256
+    after>\".\nRECORD=${LIFEOS_OVERLAY_RECORD:-/home/agent/.local/state/agentbox/lifeos-install.overlay}\nTIMEOUT=${LIFEOS_USER_TIMEOUT:-60}\nKEEP=20\nNO_PUSH=disabled://agentbox-hub-never-pushes\nOVERLAY=CONFIG/settings.user.json\n\nlog()
+    { echo \"lifeos-user-copy: $*\"; }\ng() { git -C \"$USER_DIR\" -c core.hooksPath=/dev/null
+    -c core.fsmonitor=false -c commit.gpgSign=false -c gc.auto=0 \"$@\"; }\nquiet()
+    { \"$@\" >/dev/null 2>&1; }\nsha() { sha256sum | cut -d' ' -f1; }\n\n# The clone's
+    whole config, written over whatever is there: agents here can edit it, and a\n#
+    filter or an insteadOf in it would run in this container, beside the key.\nour_config()
+    {   # <config file>\n  cat >\"$1\" <<CONFIG\n[core]\n\trepositoryformatversion
+    = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n[remote \"origin\"]\n\turl
+    = $URL\n\tpushurl = $NO_PUSH\n\tfetch = +refs/heads/main:refs/remotes/origin/main\n[branch
+    \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\nCONFIG\n}\n\n# The network
+    step: its output goes to a file in memory, and only a known cause is logged.\nnet()
+    {\n  timeout -k 5 \"$TIMEOUT\" \"$@\" >\"$RUNTIME_DIR/out\" 2>&1 && return 0\n
+    \ rc=$?\n  why=\"git exit $rc\"\n  case $rc in 124|137|143) why=\"no answer in
+    ${TIMEOUT}s\" ;; esac\n  if grep -q 'Permission denied' \"$RUNTIME_DIR/out\";
+    then why=\"the key was refused\"; fi\n  if grep -q 'Host key verification failed'
+    \"$RUNTIME_DIR/out\"; then why=\"host key not the pinned one\"; fi\n  return 1\n}\n\nis_our_clone()
+    {\n  [ ! -L \"$USER_DIR\" ] && [ -d \"$USER_DIR/.git\" ] &&\n    [ \"$(git config
+    --file \"$USER_DIR/.git/config\" --get remote.origin.url 2>/dev/null)\" = \"$URL\"
+    ] &&\n    quiet g rev-parse -q --verify 'HEAD^{commit}'\n}\n\nfirst_copy() {\n
+    \ parent=$(dirname \"$USER_DIR\")\n  mkdir -p \"$parent\" || { log \"FAIL: cannot
+    create the directory; nothing copied\"; return; }\n  rm -rf \"$parent\"/.USER-copy.*
+    \  # a clone cut off on an earlier start\n  new=$parent/.USER-copy.$$\n  if !
+    net git clone -q --no-tags --single-branch -b main \"$URL\" \"$new\" ||\n     !
+    our_config \"$new/.git/config\"; then\n    rm -rf \"$new\"\n    log \"FAIL: could
+    not clone (${why:-config}); nothing changed\"; return\n  fi\n  if [ -e \"$USER_DIR\"
+    ] || [ -L \"$USER_DIR\" ]; then\n    aside=$USER_DIR.before-copy-$STAMP\n    if
+    [ -e \"$aside\" ] || ! mv \"$USER_DIR\" \"$aside\"; then\n      rm -rf \"$new\"\n
+    \     log \"FAIL: could not move the old directory aside; nothing changed\"; return\n
+    \   fi\n    log \"what was there is now $(basename \"$aside\")\"\n  fi\n  mv \"$new\"
+    \"$USER_DIR\" || { log \"FAIL: could not put the clone in place; it is retried
+    on the next start\"; return; }\n  log \"cloned $(g rev-parse --short HEAD), $(g
+    ls-files | wc -l | tr -d ' ') files\"\n}\n\n# True when all that differs from
+    HEAD is what the entrypoint itself wrote on top of it.\nonly_the_entrypoints_edit()
+    {   # <HEAD's tree> <the work tree's tree>\n  [ \"$(g diff-tree -r --no-renames
+    --name-only \"$1\" \"$2\")\" = \"$OVERLAY\" ] || return 1\n  [ -r \"$RECORD\"
+    ] && [ -f \"$USER_DIR/$OVERLAY\" ] || return 1\n  read -r before after <\"$RECORD\"
+    || return 1\n  committed=absent\n  if quiet g cat-file -e \"$1:$OVERLAY\"; then
+    committed=$(g cat-file blob \"$1:$OVERLAY\" | sha); fi\n  [ \"$before\" = \"$committed\"
+    ] && [ \"$after\" = \"$(sha <\"$USER_DIR/$OVERLAY\")\" ]\n}\n\nrefresh() {   #
+    1: nothing changed\n  if ! net git -C \"$USER_DIR\" -c core.hooksPath=/dev/null
+    -c gc.auto=0 fetch -q --no-tags --no-write-fetch-head origin; then\n    log \"FAIL:
+    could not fetch ($why); nothing changed, still at $(g rev-parse --short HEAD)\";
+    return 1\n  fi\n  if ! new=$(g rev-parse refs/remotes/origin/main) || ! old_tree=$(g
+    rev-parse 'HEAD^{tree}'); then\n    log \"FAIL: cannot read the clone; nothing
+    changed\"; return 1\n  fi\n\n  # The work tree as a commit, built in an index
+    of our own: until the branch exists,\n  # neither the files, the clone's index
+    nor its main have moved.\n  export GIT_INDEX_FILE=\"$RUNTIME_DIR/index\"\n  if
+    ! quiet g read-tree HEAD || ! quiet g add -A; then\n    log \"FAIL: could not
+    read the local changes; nothing changed\"; return 1\n  fi\n  # Files ignored here
+    that main now has: the reset would overwrite them.\n  g diff-tree -r --no-renames
+    --diff-filter=A -z --name-only \"$old_tree\" \"$new\" | tr '\\0' '\\n' |\n    while
+    IFS= read -r f; do\n      if [ -f \"$USER_DIR/$f\" ]; then quiet g --literal-pathspecs
+    add -f -- \"$f\" || exit 1; fi\n    done || { log \"FAIL: could not read the local
+    changes; nothing changed\"; return 1; }\n  tree=$(g write-tree 2>/dev/null) ||
+    { log \"FAIL: could not save the local changes; nothing changed\"; return 1; }\n\n
+    \ ahead=no\n  quiet g merge-base --is-ancestor HEAD \"$new\" || ahead=yes\n  parents=\"-p
+    HEAD\"\n  if quiet g rev-parse -q --verify refs/heads/main &&\n     ! quiet g
+    merge-base --is-ancestor refs/heads/main \"$new\" &&\n     ! quiet g merge-base
+    --is-ancestor refs/heads/main HEAD; then\n    ahead=yes; parents=\"-p HEAD -p
+    refs/heads/main\"\n  fi\n  if [ \"$ahead\" = yes ] || { [ \"$tree\" != \"$old_tree\"
+    ] && ! only_the_entrypoints_edit \"$old_tree\" \"$tree\"; }; then\n    branch=hub-local-$STAMP\n
+    \   # shellcheck disable=SC2086  # $parents is words\n    if ! commit=$(echo \"Local
+    changes on agentbox-hub before the refresh of $STAMP\" | g commit-tree \"$tree\"
+    $parents 2>/dev/null) ||\n       ! quiet g update-ref \"refs/heads/$branch\" \"$commit\"
+    \"\"; then\n      log \"FAIL: could not save the local changes; nothing changed\";
+    return 1\n    fi\n    log \"local changes ($(g diff-tree -r --no-renames --name-only
+    \"$old_tree\" \"$tree\" | wc -l | tr -d ' ') files) saved in $branch\"\n  fi\n\n
+    \ # No other process has this volume yet, so a lock is a killed one's.\n  rm -f
+    \"$USER_DIR/.git/index.lock\"\n  # Our index becomes the clone's, so the reset
+    also removes the files just saved.\n  cp \"$GIT_INDEX_FILE\" \"$USER_DIR/.git/index\"\n
+    \ unset GIT_INDEX_FILE\n  quiet g rebase --quit\n  if ! quiet g symbolic-ref HEAD
+    refs/heads/main || ! quiet g reset -q --hard \"$new\"; then\n    log \"FAIL: could
+    not reset main to $(g rev-parse --short \"$new\"); the next start tries again\";
+    return\n  fi\n  g for-each-ref --sort=-refname --format='%(refname)' 'refs/heads/hub-local-*'
+    | tail -n \"+$((KEEP + 1))\" |\n    while IFS= read -r ref; do quiet g update-ref
+    -d \"$ref\"; done\n  log \"at $(g rev-parse --short HEAD), $(g ls-files | wc -l
+    | tr -d ' ') files\"\n}\n\nmain() {\n  if [ \"${LIFEOS_USER_COPY:-}\" != on ];
+    then log \"off (LIFEOS_USER_COPY is not \\\"on\\\"); nothing touched\"; return;
+    fi\n  if [ ! -s \"$KEY_FILE\" ]; then\n    log \"no key at $KEY_FILE (1Password
+    item lifeos-user-readonly-deploy-key); nothing touched\"; return\n  fi\n  umask
+    077\n  # In memory, and gone when this ends: the key is never on the home volume.\n
+    \ trap 'rm -rf \"$RUNTIME_DIR\"' EXIT\n  trap 'exit 1' TERM INT\n  if ! mkdir
+    -p \"$RUNTIME_DIR\" || ! cp \"$KEY_FILE\" \"$RUNTIME_DIR/id\" || ! chmod 600 \"$RUNTIME_DIR/id\";
+    then\n    log \"FAIL: could not copy the key to memory; nothing touched\"; return\n
+    \ fi\n  export HOME=\"$RUNTIME_DIR\" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+    GIT_TERMINAL_PROMPT=0\n  export GIT_SSH_COMMAND=\"ssh -i $RUNTIME_DIR/id -o IdentitiesOnly=yes
+    \\\n-o UserKnownHostsFile=$KNOWN_HOSTS -o StrictHostKeyChecking=yes -o BatchMode=yes
+    -o ConnectTimeout=15 -o ConnectionAttempts=3\"\n  export GIT_AUTHOR_NAME=lifeos-user-copy
+    GIT_AUTHOR_EMAIL=lifeos-user-copy@agentbox-hub.invalid\n  export GIT_COMMITTER_NAME=lifeos-user-copy
+    GIT_COMMITTER_EMAIL=lifeos-user-copy@agentbox-hub.invalid\n  STAMP=$(date +%Y%m%d-%H%M%S)\n
+    \ why=\"\"\n  if is_our_clone; then\n    cp \"$USER_DIR/.git/config\" \"$RUNTIME_DIR/config\"
+    && our_config \"$USER_DIR/.git/config\" ||\n      { log \"FAIL: cannot write to
+    the clone; nothing changed\"; return; }\n    refresh || cp \"$RUNTIME_DIR/config\"
+    \"$USER_DIR/.git/config\"\n  else\n    first_copy\n  fi\n  # LIFEOS/MEMORY links
+    here; the backup leaves most of it out, so it can be missing.\n  if is_our_clone;
+    then mkdir -p \"$USER_DIR/MEMORY\"; fi\n}\n\n# In a subshell, so not even a shell
+    error can keep the pod from starting.\n( main )\nexit 0\n"
+  passwd: |
+    root:x:0:0:root:/root:/bin/sh
+    agent:x:1000:1000:agent:/home/agent:/bin/sh
+kind: ConfigMap
+metadata:
+  name: agentbox-lifeos-user-copy
+  namespace: agentbox-hub
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+  name: agentbox-cache
+  namespace: agentbox-hub
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
+  storageClassName: local-path
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  labels:
+    app: agentbox
+  name: agentbox
+  namespace: agentbox-hub
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: agentbox
+  serviceName: agentbox
+  template:
+    metadata:
+      annotations:
+        backup.velero.io/backup-volumes-excludes: cache,tmp,runtime
+      labels:
+        app: agentbox
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: homelab.apj.dev/critical-stateful
+                operator: In
+                values:
+                - "true"
+      automountServiceAccountToken: false
+      containers:
+      - env:
+        - name: TETHER_HUB_URL
+          value: https://tetherd-hub.apj.dev
+        - name: TETHER_HUB_SECRET_FILE
+          value: /run/secrets/agentbox/tether-hub/secret
+        - name: TETHER_SATELLITE_NAME
+          value: agentbox-hub
+        - name: TETHER_HUB_SESSIONS
+          value: "true"
+        - name: TETHER_WEBPUSH_SUBJECT
+          value: https://tetherd-hub.apj.dev
+        - name: AGENTBOX_SSHD
+          value: "off"
+        - name: AGENTBOX_NETBIRD
+          value: "off"
+        - name: AGENTBOX_LIFEOS
+          value: "off"
+        - name: AGENTBOX_TETHER_MCP
+          value: "1"
+        - name: NODE_OPTIONS
+          value: --max-old-space-size=3072
+        - name: GOMAXPROCS
+          value: "2"
+        - name: GOFLAGS
+          value: -mod=mod
+        - name: TZ
+          value: America/Chicago
+        - name: TETHER_LITELLM_URL
+          value: https://litellm-proxy.lab.apj.dev
+        - name: TETHER_NOTIFY
+          value: webpush
+        - name: AGENTBOX_STOP_TIMEOUT
+          value: "100"
+        - name: AGENTBOX_RUNTIME_DIR
+          value: /run/agentbox/runtime
+        - name: GOCACHE
+          value: /var/cache/agentbox/go-build
+        - name: GOMODCACHE
+          value: /var/cache/agentbox/go-mod
+        - name: npm_config_cache
+          value: /var/cache/agentbox/npm
+        - name: NPM_CONFIG_PREFIX
+          value: /home/agent/.local
+        image: git.apj.dev/lordmuffin/agentbox:PIN
+        imagePullPolicy: IfNotPresent
+        name: agentbox
+        resources:
+          limits:
+            cpu: "4"
+            memory: 10Gi
+          requests:
+            cpu: 250m
+            memory: 3Gi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          privileged: false
+          readOnlyRootFilesystem: false
+          runAsNonRoot: true
+          seccompProfile:
+            type: RuntimeDefault
+        volumeMounts:
+        - mountPath: /run/secrets/agentbox/tether-hub
+          name: tether-hub
+          readOnly: true
+        - mountPath: /home/agent
+          name: home
+        - mountPath: /var/cache/agentbox
+          name: cache
+        - mountPath: /tmp
+          name: tmp
+        - mountPath: /run/agentbox
+          name: runtime
+        - mountPath: /run/secrets/agentbox/tether-hmac
+          name: tether-hmac
+          readOnly: true
+        - mountPath: /run/secrets/agentbox/forgejo-token
+          name: forgejo-token
+          readOnly: true
+        - mountPath: /run/secrets/agentbox/git-ssh
+          name: git-ssh
+          readOnly: true
+        - mountPath: /run/secrets/agentbox/git-ssh-known-hosts
+          name: git-ssh-known-hosts
+          readOnly: true
+        - mountPath: /run/secrets/agentbox/anthropic-api-key
+          name: anthropic-api-key
+          readOnly: true
+      enableServiceLinks: false
+      imagePullSecrets:
+      - name: agentbox-registry-pull
+      initContainers:
+      - command:
+        - /bin/sh
+        - /opt/lifeos-user-copy/copy.sh
+        env:
+        - name: LIFEOS_USER_COPY
+          value: "on"
+        image: alpine/git:v2.54.0
+        name: lifeos-user-copy
+        resources:
+          limits:
+            cpu: 500m
+            memory: 256Mi
+          requests:
+            cpu: 10m
+            memory: 32Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          seccompProfile:
+            type: RuntimeDefault
+        volumeMounts:
+        - mountPath: /home/agent
+          name: home
+        - mountPath: /run/agentbox
+          name: runtime
+        - mountPath: /opt/lifeos-user-copy
+          name: lifeos-user-copy-script
+          readOnly: true
+        - mountPath: /etc/passwd
+          name: lifeos-user-copy-script
+          readOnly: true
+          subPath: passwd
+        - mountPath: /run/secrets/agentbox/lifeos-user-readonly
+          name: lifeos-user-readonly-key
+          readOnly: true
+        - mountPath: /run/secrets/agentbox/git-ssh-known-hosts
+          name: git-ssh-known-hosts
+          readOnly: true
+      nodeSelector:
+        kubernetes.io/hostname: lxc-k3s2-agent-a
+      priorityClassName: agentbox
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        runAsGroup: 1000
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 120
+      volumes:
+      - name: cache
+        persistentVolumeClaim:
+          claimName: agentbox-cache
+      - name: lifeos-user-readonly-key
+        secret:
+          defaultMode: 256
+          items:
+          - key: private-key
+            path: key
+          optional: true
+          secretName: agentbox-lifeos-user-readonly
+      - configMap:
+          defaultMode: 292
+          name: agentbox-lifeos-user-copy
+        name: lifeos-user-copy-script
+      - name: tether-hub
+        secret:
+          defaultMode: 256
+          items:
+          - key: secret
+            path: secret
+          optional: true
+          secretName: agentbox-tether-hub-secret
+      - emptyDir:
+          sizeLimit: 8Gi
+        name: tmp
+      - emptyDir:
+          medium: Memory
+          sizeLimit: 16Mi
+        name: runtime
+      - name: tether-hmac
+        secret:
+          defaultMode: 256
+          items:
+          - key: key
+            path: key
+          secretName: agentbox-tether-hmac
+      - name: forgejo-token
+        secret:
+          defaultMode: 256
+          items:
+          - key: token
+            path: token
+          secretName: agentbox-forgejo-token
+      - name: git-ssh
+        secret:
+          defaultMode: 256
+          items:
+          - key: private-key
+            path: key
+          optional: true
+          secretName: agentbox-git-ssh
+      - configMap:
+          defaultMode: 292
+          items:
+          - key: known_hosts
+            path: known_hosts
+          name: agentbox-git-ssh-known-hosts
+          optional: true
+        name: git-ssh-known-hosts
+      - name: anthropic-api-key
+        secret:
+          defaultMode: 256
+          items:
+          - key: credential
+            path: credential
+          optional: true
+          secretName: agentbox-anthropic-api-key
+  volumeClaimTemplates:
+  - metadata:
+      name: home
+    spec:
+      accessModes:
+      - ReadWriteOnce
+      resources:
+        requests:
+          storage: 40Gi
+      storageClassName: local-path
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: agentbox
+  namespace: agentbox-hub
+spec:
+  maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: agentbox
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agentbox-egress
+  namespace: agentbox-hub
+spec:
+  egress:
+  - ports:
+    - port: 443
+      protocol: TCP
+    to:
+    - ipBlock:
+        cidr: 160.79.104.0/23
+    - ipBlock:
+        cidr: 153.61.224.0/22
+  - ports:
+    - port: 443
+      protocol: TCP
+    to:
+    - ipBlock:
+        cidr: 142.250.0.0/15
+    - ipBlock:
+        cidr: 172.253.0.0/16
+    - ipBlock:
+        cidr: 74.125.0.0/16
+  - ports:
+    - port: 443
+      protocol: TCP
+    to:
+    - ipBlock:
+        cidr: 104.16.0.0/13
+  - ports:
+    - port: 443
+      protocol: TCP
+    to:
+    - ipBlock:
+        cidr: 140.82.112.0/20
+    - ipBlock:
+        cidr: 143.55.64.0/20
+    - ipBlock:
+        cidr: 192.30.252.0/22
+    - ipBlock:
+        cidr: 185.199.108.0/22
+  - ports:
+    - port: 443
+      protocol: TCP
+    to:
+    - ipBlock:
+        cidr: 172.217.0.0/16
+    - ipBlock:
+        cidr: 173.194.0.0/16
+    - ipBlock:
+        cidr: 192.178.0.0/15
+  - ports:
+    - port: 443
+      protocol: TCP
+    to:
+    - ipBlock:
+        cidr: 34.111.134.1/32
+    - ipBlock:
+        cidr: 34.143.72.0/21
+  - ports:
+    - port: 8443
+      protocol: TCP
+    to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: traefik
+  - ports:
+    - port: 2222
+      protocol: TCP
+    to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: forgejo
+  - ports:
+    - port: 8080
+      protocol: TCP
+    to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: observability
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/component: gateway
+          app.kubernetes.io/name: loki
+  podSelector:
+    matchLabels:
+      app: agentbox
+  policyTypes:
+  - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: agentbox-hub
+spec:
+  egress:
+  - ports:
+    - port: 53
+      protocol: UDP
+    - port: 53
+      protocol: TCP
+    to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+  podSelector: {}
+  policyTypes:
+  - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: agentbox-hub
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+---
+apiVersion: onepassword.com/v1
+kind: OnePasswordItem
+metadata:
+  name: agentbox-anthropic-api-key
+  namespace: agentbox-hub
+spec:
+  itemPath: vaults/HomeLab/items/agentbox-hub-anthropic-api-key
+---
+apiVersion: onepassword.com/v1
+kind: OnePasswordItem
+metadata:
+  name: agentbox-forgejo-token
+  namespace: agentbox-hub
+spec:
+  itemPath: vaults/HomeLab/items/agentbox-hub-forgejo-token
+---
+apiVersion: onepassword.com/v1
+kind: OnePasswordItem
+metadata:
+  name: agentbox-git-ssh
+  namespace: agentbox-hub
+spec:
+  itemPath: vaults/HomeLab/items/agentbox-hub-git-ssh
+---
+apiVersion: onepassword.com/v1
+kind: OnePasswordItem
+metadata:
+  name: agentbox-lifeos-user-readonly
+  namespace: agentbox-hub
+spec:
+  itemPath: vaults/HomeLab/items/lifeos-user-readonly-deploy-key
+---
+apiVersion: onepassword.com/v1
+kind: OnePasswordItem
+metadata:
+  name: agentbox-registry-pull
+  namespace: agentbox-hub
+spec:
+  itemPath: vaults/HomeLab/items/agentbox-hub-registry-pull
+type: kubernetes.io/dockerconfigjson
+---
+apiVersion: onepassword.com/v1
+kind: OnePasswordItem
+metadata:
+  name: agentbox-tether-hmac
+  namespace: agentbox-hub
+spec:
+  itemPath: vaults/HomeLab/items/agentbox-hub-tether-hmac
+---
+apiVersion: onepassword.com/v1
+kind: OnePasswordItem
+metadata:
+  name: agentbox-tether-hub-secret
+  namespace: agentbox-hub
+spec:
+  itemPath: vaults/HomeLab/items/agentbox-hub-tether-hub-secret

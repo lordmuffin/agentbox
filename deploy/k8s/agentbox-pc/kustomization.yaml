@@ -1,0 +1,58 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# agentbox-pc: the second coding satellite of the multi-tenant Tether hub, on Andrew's gaming PC
+# (node andrew-gamingpc), because agentbox-hub has no CPU left for a third session. Applied by
+# deploy/flux/k3s2/pc/, its own Flux tenant in its own namespace (deploy/PLATFORM-HANDOFF.md
+# §PC instance; homelab-gitops docs/agentbox.md §Third instance).
+#
+# The same machine as ../agentbox-hub: both are ../base with ../components/satellite and the
+# live channel's image. tests/deploy (PcInstance) fails on any difference but these:
+#   values.yaml     node, size, home volume
+#   satellite.yaml  the name the hub knows it by, and the cache limit
+#   cache-pvc.yaml  15Gi for saved builds, not 20Gi
+#   the patches below and onepassworditem-tether-hub-secret.yaml: its OWN 1Password items,
+#                   prefixed agentbox-pc-, none shared with agentbox-hub or the live instance
+#   NONE of Andrew's personal LifeOS files. Everything about them is in ../agentbox-hub alone, so
+#                   there is nothing here to take out. LifeOS itself is installed on the first
+#                   start as on every agentbox (AGENTBOX_LIFEOS_INSTALL keeps its default), with
+#                   its own blank personal files.
+# Nothing cluster-scoped, as in ../agentbox-hub: PriorityClass agentbox is reused, and the
+# tenant stub makes the Namespace.
+namespace: agentbox-pc
+resources:
+  - ../base
+  - onepassworditem-tether-hub-secret.yaml
+  - cache-pvc.yaml
+components:
+  - ../components/satellite
+  - ../components/image-live
+patches:
+  - path: satellite.yaml
+    target:
+      group: apps
+      version: v1
+      kind: StatefulSet
+      name: agentbox
+  - path: values.yaml
+    target:
+      group: apps
+      version: v1
+      kind: StatefulSet
+      name: agentbox
+  # The 1Password items. The Secret names stay as in base (they are per namespace); only the
+  # item each one reads changes. git-ssh and anthropic-api-key are optional.
+  - target: {group: onepassword.com, version: v1, kind: OnePasswordItem, name: agentbox-tether-hmac}
+    patch: |-
+      - {op: replace, path: /spec/itemPath, value: vaults/HomeLab/items/agentbox-pc-tether-hmac}
+  - target: {group: onepassword.com, version: v1, kind: OnePasswordItem, name: agentbox-registry-pull}
+    patch: |-
+      - {op: replace, path: /spec/itemPath, value: vaults/HomeLab/items/agentbox-pc-registry-pull}
+  - target: {group: onepassword.com, version: v1, kind: OnePasswordItem, name: agentbox-forgejo-token}
+    patch: |-
+      - {op: replace, path: /spec/itemPath, value: vaults/HomeLab/items/agentbox-pc-forgejo-token}
+  - target: {group: onepassword.com, version: v1, kind: OnePasswordItem, name: agentbox-git-ssh}
+    patch: |-
+      - {op: replace, path: /spec/itemPath, value: vaults/HomeLab/items/agentbox-pc-git-ssh}
+  - target: {group: onepassword.com, version: v1, kind: OnePasswordItem, name: agentbox-anthropic-api-key}
+    patch: |-
+      - {op: replace, path: /spec/itemPath, value: vaults/HomeLab/items/agentbox-pc-anthropic-api-key}

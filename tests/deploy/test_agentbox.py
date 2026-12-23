@@ -814,7 +814,7 @@ class FluxWiring(unittest.TestCase):
             kus = yaml.safe_load((FLUX / entry / "kustomization.yaml").read_text())
             self.assertEqual(kus["resources"], ["agentbox.yaml"], entry)
         self.assertEqual(sorted(str(p.relative_to(FLUX).parent) for p in FLUX.rglob("kustomization.yaml")),
-                         sorted([*ENTRIES, HUB_ENTRY]))  # HUB_ENTRY: HubInstance below
+                         sorted([*ENTRIES, HUB_ENTRY, PC_ENTRY]))  # HubInstance and PcInstance below
 
     def test_one_name_in_both_k3s2_channels(self):
         # The stub moving k3s2 from live to lab then updates one Kustomization's path;
@@ -1449,6 +1449,33 @@ def assert_saved_builds(case, objs, namespace, size):
     case.assertEqual([m["mountPath"] for m in c["volumeMounts"] if m["name"] == "cache"], ["/var/cache/agentbox"])
 
 
+# --- agentbox-pc (deploy/README.md §PC instance) ---
+PC = DEPLOY / "k8s/agentbox-pc"
+PC_NAMESPACE = "agentbox-pc"
+PC_ENTRY = "k3s2/pc"
+SATELLITE = DEPLOY / "k8s/components/satellite"
+PC_ITEMS = {name: (item.replace("agentbox-hub-", "agentbox-pc-"), optional)
+            for name, (item, optional) in HUB_ITEMS.items() if item not in HUB_UNPREFIXED_ITEMS}
+# What hub_differences may find between agentbox-hub's pod and agentbox-pc's: the name, and the
+# init container with Andrew's personal LifeOS files. Everything else is the same machine.
+PC_WITHOUT = {"env": set(), "off": set(), "changed": {"TETHER_SATELLITE_NAME"}, "mounts": set(),
+              "init": {"lifeos-user-copy"}}
+PERSONAL_LIFEOS = ("LIFEOS_USER_COPY", "lifeos-user-copy", "lifeos-user-readonly")
+
+
+def by_name(obj):
+    """The object with its lists of named things sorted: their order means nothing to Kubernetes."""
+    if isinstance(obj, dict):
+        return {k: by_name(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        out = [by_name(v) for v in obj]
+        for key in ("mountPath", "name"):
+            if out and all(isinstance(v, dict) and key in v for v in out):
+                return sorted(out, key=lambda v: v[key])
+        return out
+    return obj
+
+
 # tether/entrypoint.sh: a DNS label, or the <label>.<tenant id> a multi-tenant hub's
 # Computers sheet shows (tether internal/events.OriginPattern).
 SATELLITE_NAME = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]{1,12})?$")
@@ -1488,7 +1515,7 @@ class HubInstance(unittest.TestCase):
 
     def test_takes_the_live_channel_image_like_k3s2s_live_overlay(self):
         comps = yaml.safe_load((HUB / "kustomization.yaml").read_text())["components"]
-        self.assertEqual(comps, ["../components/image-live"])
+        self.assertEqual(comps, ["../components/satellite", "../components/image-live"])
         self.assertEqual(self.c["image"], statefulset(build(LIVE))["spec"]["template"]["spec"]["containers"][0]["image"])
 
     # -- no collision --------------------------------------------------------------------
@@ -1518,6 +1545,17 @@ class HubInstance(unittest.TestCase):
             self.assertNotIn("agentbox-hub", (overlay / "kustomization.yaml").read_text())
         for f in (BASE / "kustomization.yaml", *(p for p in BASE.glob("*.yaml"))):
             self.assertNotIn("agentbox-hub", f.read_text(), f.name)
+
+    def test_the_render_is_the_saved_one(self):
+        # The shared half moved to components/satellite for agentbox-pc; this pod must not notice.
+        # tests/fixtures/agentbox-hub-render.yaml says how to change it on purpose.
+        got = copy.deepcopy(self.objs)
+        (c,) = statefulset(got)["spec"]["template"]["spec"]["containers"]
+        c["image"] = f"{IMAGE}:PIN"
+        got, want = keyed(got), keyed(docs(ROOT / "tests/fixtures/agentbox-hub-render.yaml"))
+        self.assertEqual(set(got), set(want))
+        for key in want:
+            self.assertEqual(by_name(got[key]), by_name(want[key]), key)
 
     # -- the satellite -----------------------------------------------------------------------
     def test_satellite_env(self):
@@ -1734,6 +1772,150 @@ class HubInstance(unittest.TestCase):
                      "34.111.134.1/32", "34.143.72.0/21"):  # Antigravity
             self.assertIn(cidr, cidrs)
         self.assertIn("160.79.104.0/23", cidrs)  # Claude Code
+
+
+@needs_kustomize
+class PcInstance(unittest.TestCase):
+    """deploy/k8s/agentbox-pc: the second coding satellite, on Andrew's gaming PC. The same
+    machine as agentbox-hub except for what is listed here, and none of Andrew's personal
+    LifeOS files."""
+
+    def setUp(self):
+        self.objs, self.hub = build(PC), build(HUB)
+        self.sts = statefulset(self.objs)
+        self.pod = self.sts["spec"]["template"]["spec"]
+        (self.c,) = self.pod["containers"]
+        self.env = {e["name"]: e.get("value") for e in self.c["env"]}
+
+    def test_entry_is_its_own_kustomization(self):
+        (flux,) = docs(FLUX / PC_ENTRY / "agentbox.yaml")
+        (hub,) = docs(FLUX / HUB_ENTRY / "agentbox.yaml")
+        self.assertEqual(flux["metadata"], {"name": "agentbox-pc"})
+        self.assertEqual(flux["spec"], dict(hub["spec"], path="./deploy/k8s/agentbox-pc"))
+        kus = yaml.safe_load((FLUX / PC_ENTRY / "kustomization.yaml").read_text())
+        self.assertEqual(kus["resources"], ["agentbox.yaml"])
+
+    def test_everything_is_in_its_own_namespace_and_nothing_cluster_scoped(self):
+        self.assertTrue(self.objs)
+        for o in self.objs:
+            key = (o["kind"], o["metadata"]["name"])
+            self.assertEqual(o["metadata"].get("namespace"), PC_NAMESPACE, key)
+            self.assertNotIn(o["kind"], CLUSTER_SCOPED, key)
+
+    # -- the same machine as agentbox-hub --------------------------------------------------------
+    def test_the_pod_differs_from_the_hubs_only_as_listed(self):
+        hub = statefulset(self.hub)["spec"]["template"]["spec"]
+        self.assertEqual(hub_differences(hub, self.pod), PC_WITHOUT)
+        self.assertEqual(set(self.env) - {e["name"] for e in hub["containers"][0]["env"]}, {"AGENTBOX_CACHE_MAX_GB"})
+
+    def test_nothing_else_differs_from_the_hub(self):
+        # agentbox-hub's render with the listed differences made by hand is this one.
+        want = keyed(copy.deepcopy(self.hub))
+        for key in (("ConfigMap", "agentbox-lifeos-user-copy"), ("OnePasswordItem", "agentbox-lifeos-user-readonly")):
+            del want[key]
+        for (kind, name), o in want.items():
+            o["metadata"]["namespace"] = PC_NAMESPACE
+            if kind == "OnePasswordItem":
+                o["spec"]["itemPath"] = f"vaults/HomeLab/items/{PC_ITEMS[name][0]}"
+        want["PersistentVolumeClaim", "agentbox-cache"]["spec"]["resources"]["requests"]["storage"] = "15Gi"
+        spec = want["StatefulSet", "agentbox"]["spec"]
+        spec["volumeClaimTemplates"][0]["spec"]["resources"]["requests"]["storage"] = "20Gi"
+        pod = spec["template"]["spec"]
+        pod["nodeSelector"] = {"kubernetes.io/hostname": "andrew-gamingpc"}
+        del pod["affinity"]
+        pod["initContainers"] = []
+        pod["volumes"] = [v for v in pod["volumes"] if not v["name"].startswith("lifeos-user-")]
+        (c,) = pod["containers"]
+        c["resources"] = {"requests": {"cpu": "2", "memory": "3Gi"}, "limits": {"cpu": "4", "memory": "6Gi"}}
+        c["env"] = [e for e in c["env"] if e["name"] != "TETHER_SATELLITE_NAME"] + [
+            {"name": "TETHER_SATELLITE_NAME", "value": "agentbox-pc"}, {"name": "AGENTBOX_CACHE_MAX_GB", "value": "15"}]
+        got = keyed(self.objs)
+        self.assertEqual(set(got), set(want))
+        for key in want:
+            self.assertEqual(by_name(got[key]), by_name(want[key]), key)
+
+    def test_takes_the_live_channel_image(self):
+        comps = yaml.safe_load((PC / "kustomization.yaml").read_text())["components"]
+        self.assertEqual(comps, ["../components/satellite", "../components/image-live"])
+
+    def test_satellite_settings(self):
+        self.assertEqual(self.env["TETHER_HUB_URL"], "https://tetherd-hub.apj.dev")
+        self.assertEqual(self.env["TETHER_SATELLITE_NAME"], "agentbox-pc")
+        self.assertEqual(self.env["TETHER_HUB_SESSIONS"], "true")
+        for name in ("TETHER_SATELLITES", "TETHER_TENANCY"):
+            self.assertNotIn(name, self.env)
+        # LifeOS as every new agentbox gets it, without the background jobs.
+        self.assertNotIn("AGENTBOX_LIFEOS_INSTALL", self.env)
+        for name in ("AGENTBOX_LIFEOS", "AGENTBOX_SSHD", "AGENTBOX_NETBIRD"):
+            self.assertEqual(self.env[name], "off", name)
+        # Kept from the base: GOMAXPROCS and NODE_OPTIONS.
+        live = {e["name"]: e.get("value") for e in statefulset(build(LIVE))["spec"]["template"]["spec"]["containers"][0]["env"]}
+        for name in ("GOMAXPROCS", "NODE_OPTIONS"):
+            self.assertEqual(self.env[name], live[name], name)
+
+    # -- Andrew's personal files -------------------------------------------------------------------
+    def test_none_of_andrews_personal_lifeos_files(self):
+        text = yaml.safe_dump(self.objs)
+        for word in PERSONAL_LIFEOS:
+            self.assertNotIn(word, text)
+        self.assertFalse(self.pod.get("initContainers"))
+        # Nor in what the two satellites share: only agentbox-hub adds them, none is taken out.
+        for f in SATELLITE.glob("*.yaml"):
+            for word in PERSONAL_LIFEOS:
+                self.assertNotIn(word, f.read_text(), f.name)
+
+    # -- placement and size --------------------------------------------------------------------------
+    def test_waits_for_the_gaming_pc_and_nothing_else(self):
+        self.assertEqual(self.pod["nodeSelector"], {"kubernetes.io/hostname": "andrew-gamingpc"})
+        self.assertNotIn("affinity", self.pod)  # not on the critical-stateful allowlist, on purpose
+        self.assertNotIn("tolerations", self.pod)  # while Andrew plays, a restarted pod waits
+
+    def test_sizes(self):
+        self.assertEqual(self.c["resources"], {"requests": {"cpu": "2", "memory": "3Gi"},
+                                               "limits": {"cpu": "4", "memory": "6Gi"}})
+        (vct,) = self.sts["spec"]["volumeClaimTemplates"]
+        self.assertEqual(vct["spec"]["storageClassName"], "local-path")
+        self.assertEqual(vct["spec"]["resources"]["requests"]["storage"], "20Gi")
+        assert_saved_builds(self, self.objs, PC_NAMESPACE, "15Gi")
+        self.assertEqual(self.env["AGENTBOX_CACHE_MAX_GB"], "15")
+
+    # -- secrets and containment ----------------------------------------------------------------------
+    def test_every_item_is_its_own_agentbox_pc_item(self):
+        items = {o["metadata"]["name"]: o["spec"]["itemPath"] for o in by_kind(self.objs, "OnePasswordItem")}
+        self.assertEqual(items, {n: f"vaults/HomeLab/items/{item}" for n, (item, _) in PC_ITEMS.items()})
+        for path in items.values():
+            self.assertTrue(path.startswith("vaults/HomeLab/items/agentbox-pc-"), path)
+        for v in self.pod["volumes"]:
+            if "secret" in v:
+                name = v["secret"]["secretName"]
+                self.assertIs(v["secret"].get("optional", False), PC_ITEMS[name][1], name)
+
+    def test_egress_is_the_hubs_and_nothing_gets_in(self):
+        pc, hub = ({p["metadata"]["name"]: p["spec"] for p in by_kind(objs, "NetworkPolicy")}
+                   for objs in (self.objs, self.hub))
+        self.assertEqual(pc, hub)
+        self.assertIn("104.16.0.0/13", yaml.safe_dump(pc["agentbox-egress"]))  # npm, for the LifeOS install
+        kinds = {o["kind"] for o in self.objs}
+        self.assertFalse(kinds & {"Service", "Ingress", "IngressRoute", "PrometheusRule", "ServiceAccount",
+                                  "Role", "RoleBinding"})
+        self.assertNotIn("ports", self.c)
+
+    # -- the others and the docs ------------------------------------------------------------------------
+    def test_no_other_overlay_knows_about_it(self):
+        for overlay in (LIVE, LAB, PROD, HUB):
+            self.assertNotIn("agentbox-pc", yaml.safe_dump(build(overlay)), overlay)
+
+    def test_readme_and_handoff(self):
+        for path in (DEPLOY / "README.md", HANDOFF):
+            text = path.read_text()
+            self.assertIn("\n## PC instance: agentbox-pc\n", text)
+            section = text.split("\n## PC instance: agentbox-pc\n", 1)[1].split("\n## ", 1)[0]
+            for item, _ in PC_ITEMS.values():
+                self.assertIn(f"`{item}`", section, path.name)
+            self.assertIn("push", section, path.name)
+            self.assertIn("andrew-gamingpc", section, path.name)
+        for line in ("tenant:    agentbox-pc ", "branch:    deploy/live ", "flux_path: ./deploy/flux/k3s2/pc"):
+            self.assertIn(line, section)
 
 
 class ImagePins(unittest.TestCase):

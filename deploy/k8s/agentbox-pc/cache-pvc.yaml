@@ -1,0 +1,16 @@
+# Saved builds, as in ../agentbox-hub/cache-pvc.yaml, which says why it is an object of its own,
+# why its size can't be edited here and why Flux never prunes it.
+# 15Gi and not 20Gi: the disk is shared with Andrew's games and has little room. Nominal on
+# local-path, so AGENTBOX_CACHE_MAX_GB (satellite.yaml) is what keeps to it.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: agentbox-cache
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 15Gi

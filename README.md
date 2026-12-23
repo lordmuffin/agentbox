@@ -75,11 +75,11 @@ file proxy (no network fallback).
 ## Build cache
 
 `GOCACHE`, `GOMODCACHE` and `npm_config_cache` point into `/var/cache/agentbox`. On the live, lab
-and prod instances that is an emptyDir, gone with the pod. On agentbox-hub it is the claim
-`agentbox-cache`, so saved builds survive a restart and an image release.
+and prod instances that is an emptyDir, gone with the pod. On the satellites, agentbox-hub and
+agentbox-pc, it is the claim `agentbox-cache`, so saved builds survive a restart and an image release.
 
 The claim's storage (`local-path`) enforces no size, so at each start, in the background, the
-entrypoint's `start_cache_trim` measures the folder. Over `AGENTBOX_CACHE_MAX_GB` (GiB, default 20)
+entrypoint's `start_cache_trim` measures the folder. Over `AGENTBOX_CACHE_MAX_GB` (GiB, default 20; 15 on agentbox-pc)
 it removes Go build entries, longest unused first, until the folder fits, and logs one line
 (`agentbox: cache: ...`). Under it, it does nothing and says nothing. It runs at a start only, so
 between restarts the folder can grow past the limit; Go itself drops build entries unused for five
