@@ -58,6 +58,21 @@ spec:
             # to 1 (entrypoint.sh); set explicitly so the hub's pod spec states it.
             - name: AGENTBOX_TETHER_MCP
               value: "1"
+            # The merge_pull_request tool (tether docs/auto-merge.md): sessions here ask their own
+            # tetherd to merge their pull request. SET UP, NOT ON: with no policy file on the box
+            # every merge asks for a tap (deploy/README.md §Merging its own pull requests). The
+            # token is the one fj uses, already mounted; entrypoint.sh gives tetherd a 0600 copy
+            # and drops both settings when there is no usable token, so tetherd always starts.
+            - name: TETHER_AUTO_MERGE_FORGE_URL
+              value: https://git.apj.dev
+            - name: TETHER_AUTO_MERGE_FORGE_TOKEN_FILE
+              value: /run/secrets/agentbox/forgejo-token/token
+            # Not about merging (tether docs/approval-context.md): an approval raised here carries
+            # the agent's own one-line reason, from its last message or request_approval's `why`,
+            # and the hub shows it as "Agent says". It is a claim for the person to read: no rule
+            # or decision uses it, and it is not in the push.
+            - name: TETHER_APPROVAL_CONTEXT
+              value: "true"
             # --- hub-only settings, gone -------------------------------------------
             - name: TETHER_TENANCY
               $patch: delete

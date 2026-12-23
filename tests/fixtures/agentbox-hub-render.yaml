@@ -191,6 +191,12 @@ spec:
           value: "off"
         - name: AGENTBOX_TETHER_MCP
           value: "1"
+        - name: TETHER_AUTO_MERGE_FORGE_URL
+          value: https://git.apj.dev
+        - name: TETHER_AUTO_MERGE_FORGE_TOKEN_FILE
+          value: /run/secrets/agentbox/forgejo-token/token
+        - name: TETHER_APPROVAL_CONTEXT
+          value: "true"
         - name: NODE_OPTIONS
           value: --max-old-space-size=3072
         - name: GOMAXPROCS
