@@ -1,6 +1,6 @@
-# agentbox-hub egress: what the agents in the image need, and nothing else. Replaces the base's
+# Egress of a satellite (agentbox-hub, agentbox-pc): what the agents in the image need, and nothing else. Replaces the base's
 # k3s2 allowlist (JSON patch, the prod overlay's egress.yaml is the model). Every CIDR below
-# is one of the base's, with its resolved date and drift note in ../base/networkpolicy.yaml;
+# is one of the base's, with its resolved date and drift note in ../../base/networkpolicy.yaml;
 # none is new, so when one drifts, update the base and copy it here (a test compares them).
 # default-deny and allow-dns stay as in base; ingress has no policy of its own because
 # nothing listens (the delete patches in kustomization.yaml), and default-deny closes it.
@@ -22,7 +22,7 @@
 #
 # THE HUB, tetherd-hub.apj.dev (192.168.10.20:443). Not a rule of its own, and not an
 # ipBlock for 192.168.10.20: kube-router matches AFTER kube-proxy's DNAT, so a rule that
-# names the LoadBalancer VIP or port 443 never matches (../base/networkpolicy.yaml header,
+# names the LoadBalancer VIP or port 443 never matches (../../base/networkpolicy.yaml header,
 # and tests/deploy Containment, which forbids it). The VIP is the same Traefik LB that serves
 # git.apj.dev; DNAT sends the connection to a Traefik pod on its websecure target port,
 # 8443, which is the traefik :8443 rule. Traefik routes by host, so that one rule admits the

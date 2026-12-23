@@ -1,0 +1,42 @@
+# THE agentbox-pc knobs in one place: where the pod runs, how big it is, where its home lives.
+# JSON patch operations on the base StatefulSet, like ../agentbox-hub/values.yaml.
+#
+# --- Placement --------------------------------------------------------------------------
+# Andrew's gaming PC. That node is deliberately NOT on the critical-stateful allowlist, so the
+# base's required affinity goes; homelab-gitops docs/node-scheduling.md §agentbox-pc on
+# andrew-gamingpc records this as a written exception. It holds only while the home is
+# replaceable and sessions push often (deploy/README.md §PC instance).
+# NO toleration for `gaming`, on purpose: the node's permanent taint is only a preference
+# (PreferNoSchedule), and while Andrew plays a restarted pod should wait. A running pod is not
+# evicted.
+- op: replace
+  path: /spec/template/spec/nodeSelector
+  value:
+    kubernetes.io/hostname: andrew-gamingpc
+- op: remove
+  path: /spec/template/spec/affinity
+
+# --- Resources --------------------------------------------------------------------------
+# The 2 CPU request is on purpose, unlike agentbox-hub's 250m: up to six Forgejo runners with
+# 4 CPUs each share this node, and under load a pod gets CPU in proportion to its request, so
+# this keeps the sessions' share. GOMAXPROCS and NODE_OPTIONS stay as in the base (2 procs,
+# 3Gi heap).
+- op: replace
+  path: /spec/template/spec/containers/0/resources
+  value:
+    requests:
+      cpu: "2"
+      memory: 3Gi
+    limits:
+      cpu: "4"
+      memory: 6Gi
+
+# --- Storage ----------------------------------------------------------------------------
+# local-path, on the PC's own disk, which it shares with games: 20Gi, of which LifeOS takes about
+# 1.1 GB. Nominal, local-path enforces nothing. Lost with the PC, by design.
+- op: replace
+  path: /spec/volumeClaimTemplates/0/spec/storageClassName
+  value: local-path
+- op: replace
+  path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
+  value: 20Gi

@@ -15,14 +15,15 @@ kind: Kustomization
 #                                   cluster read for a satellite other people's agents run in
 #   StorageClass/PV agentbox-xfs    not wanted: that PV is the live pod's one volume; the
 #                                   home here is a local-path claim (values.yaml)
-#   Secret agentbox-ssh-pc-token    not wanted: no PC ssh path (the delete patches in kustomization.yaml)
+#   Secret agentbox-ssh-pc-token    not wanted: no PC ssh path (../components/satellite deletes it)
 # Only the Namespace, `agentbox-hub`, is new, and the tenant stub makes it.
 #
 # What differs from the live instance, and where:
+#   ../components/satellite  everything it shares with ../agentbox-pc: the live instance's
+#                  hub-only objects and settings out, the satellite's in, a shorter egress list
 #   values.yaml    node, size, home volume
-#   satellite.yaml hub-only settings out, satellite settings in
-#   the first patches below: objects a satellite has no use for, deleted
-#   egress.yaml    a shorter egress allowlist
+#   satellite.yaml the satellite's name, and the pod's side of Andrew's LifeOS files
+#   cache-pvc.yaml the Go and npm caches on a claim, so saved builds survive a restart
 #   the patches below: every 1Password item is its OWN item, prefixed agentbox-hub-
 #                  (one exception, onepassworditem-lifeos-user-readonly.yaml)
 #   lifeos-user-copy-configmap.yaml  ANDREW'S PERSONAL LifeOS files, copied in at each start.
@@ -35,118 +36,11 @@ resources:
   - onepassworditem-tether-hub-secret.yaml
   - onepassworditem-lifeos-user-readonly.yaml
   - lifeos-user-copy-configmap.yaml
+  - cache-pvc.yaml
 components:
+  - ../components/satellite
   - ../components/image-live
 patches:
-  # Objects of ../base this instance does not carry, each deleted from the render (the
-  # base is shared with the live instance and stays as it is). One entry per object:
-  # kustomize panics on several $patch: delete documents in one patch. deploy/README.md
-  # §Hub instance says why for each group; tests/deploy pins the list.
-  # A satellite is not a hub: nothing here serves the PWA, signs a tenant in or takes webhooks.
-  - patch: |-
-      $patch: delete
-      apiVersion: onepassword.com/v1
-      kind: OnePasswordItem
-      metadata:
-        name: agentbox-tether-app-session
-  - patch: |-
-      $patch: delete
-      apiVersion: onepassword.com/v1
-      kind: OnePasswordItem
-      metadata:
-        name: agentbox-tether-seal
-  - patch: |-
-      $patch: delete
-      apiVersion: onepassword.com/v1
-      kind: OnePasswordItem
-      metadata:
-        name: agentbox-tether-vapid
-  - patch: |-
-      $patch: delete
-      apiVersion: onepassword.com/v1
-      kind: OnePasswordItem
-      metadata:
-        name: agentbox-tether-ingress
-  # The hub's satellite list is the hub's, and the PC is the live instance's.
-  - patch: |-
-      $patch: delete
-      apiVersion: onepassword.com/v1
-      kind: OnePasswordItem
-      metadata:
-        name: agentbox-tether-satellite-andrew-gamingpc
-  # The LifeOS backup push, the lab litellm-proxy key and the prod NetBird join are Andrew's
-  # own, not for a satellite other people's agents run in.
-  - patch: |-
-      $patch: delete
-      apiVersion: onepassword.com/v1
-      kind: OnePasswordItem
-      metadata:
-        name: agentbox-lifeos-user-push
-  - patch: |-
-      $patch: delete
-      apiVersion: v1
-      kind: ConfigMap
-      metadata:
-        name: agentbox-lifeos-user-push
-  - patch: |-
-      $patch: delete
-      apiVersion: onepassword.com/v1
-      kind: OnePasswordItem
-      metadata:
-        name: litellm-proxy-key
-  - patch: |-
-      $patch: delete
-      apiVersion: onepassword.com/v1
-      kind: OnePasswordItem
-      metadata:
-        name: agentbox-netbird-setup-key
-  # The ticket-to-merge bench belongs to TSF, and TSF is the hub's.
-  - patch: |-
-      $patch: delete
-      apiVersion: v1
-      kind: ConfigMap
-      metadata:
-        name: agentbox-tsf-bench-init
-  # No PC ssh path (the herdr machine of docs/agentbox.md): no authorized key, no
-  # port-forward account. The platform's Secret agentbox-ssh-pc-token is not made here.
-  - patch: |-
-      $patch: delete
-      apiVersion: v1
-      kind: ConfigMap
-      metadata:
-        name: agentbox-ssh-authorized-keys
-  - patch: |-
-      $patch: delete
-      apiVersion: v1
-      kind: ServiceAccount
-      metadata:
-        name: agentbox-ssh-pc
-  - patch: |-
-      $patch: delete
-      apiVersion: rbac.authorization.k8s.io/v1
-      kind: Role
-      metadata:
-        name: agentbox-ssh-pc
-  - patch: |-
-      $patch: delete
-      apiVersion: rbac.authorization.k8s.io/v1
-      kind: RoleBinding
-      metadata:
-        name: agentbox-ssh-pc
-  # A satellite dials out and the hub reaches it over that stream, so nothing listens for
-  # it: no Service and no ingress from Traefik (default-deny keeps ingress closed).
-  - patch: |-
-      $patch: delete
-      apiVersion: v1
-      kind: Service
-      metadata:
-        name: agentbox
-  - patch: |-
-      $patch: delete
-      apiVersion: networking.k8s.io/v1
-      kind: NetworkPolicy
-      metadata:
-        name: agentbox-ingress
   - path: satellite.yaml
     target:
       group: apps
@@ -159,16 +53,10 @@ patches:
       version: v1
       kind: StatefulSet
       name: agentbox
-  - path: egress.yaml
-    target:
-      group: networking.k8s.io
-      version: v1
-      kind: NetworkPolicy
-      name: agentbox-egress
   # The 1Password items. The Secret names stay as in base (they are per namespace); only
   # the item each one reads changes, so no item is shared with the live instance. The
   # litellm, netbird, vapid, app-session, seal, ingress, satellite-andrew-gamingpc and
-  # lifeos-push items are not here at all (the delete patches in kustomization.yaml).
+  # lifeos-push items are not here at all (../components/satellite deletes them).
   - target: {group: onepassword.com, version: v1, kind: OnePasswordItem, name: agentbox-tether-hmac}
     patch: |-
       - {op: replace, path: /spec/itemPath, value: vaults/HomeLab/items/agentbox-hub-tether-hmac}

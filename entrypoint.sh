@@ -53,6 +53,9 @@
 #      Conduit, the insight builder, the deriver and model sync on their unit files'
 #      cadence. Every line is "agentbox: lifeos ...". Not installed, or failing, never
 #      stops the harness.
+#   2d. Build cache clean-up (README §Build cache), in the background: when
+#      /var/cache/agentbox is over AGENTBOX_CACHE_MAX_GB, its oldest Go build entries go.
+#      One line, "agentbox: cache: ...", only when there was something to do or to refuse.
 #   3. No herdr Mobile Relay (docs/agentbox.md §Decisions, relay-in-pod: no).
 #   4. For each plan resume.py selects, newest first: get a pane in its worktree's
 #      workspace, `herdr agent start` the agent there (herd -R never starts one), then
@@ -151,6 +154,7 @@
 #   AGENTBOX_SSHD             off: don't run sshd at all (default on)
 #   AGENTBOX_LIFEOS           off: don't run LifeOS's services, installed or not (default on).
 #                             LIFEOS_PULSE, LIFEOS_JOBS, LIFEOS_TICK etc.: see lifeos-services.sh
+#   AGENTBOX_CACHE_MAX_GB     the size (GiB) /var/cache/agentbox is cut back to at each start (20).
 #   AGENTBOX_LIFEOS_INSTALL   off: don't install LifeOS on a volume that has none (default on).
 #                             Not the same as AGENTBOX_LIFEOS, which is only about its services.
 #   AGENTBOX_LIFEOS_INSTALL_TIMEOUT  seconds the installer gets (300)
@@ -243,6 +247,7 @@ AGENTBOX_SSHD_CONFIG=${AGENTBOX_SSHD_CONFIG:-/etc/agentbox/sshd_config}
 AGENTBOX_SSHD_DIR=${AGENTBOX_SSHD_DIR:-$HOME/.config/agentbox/sshd}
 AGENTBOX_SSH_AUTHORIZED_KEYS=${AGENTBOX_SSH_AUTHORIZED_KEYS:-/etc/agentbox/ssh/authorized_keys}
 AGENTBOX_SSHD=${AGENTBOX_SSHD:-on}
+AGENTBOX_CACHE_MAX_GB=${AGENTBOX_CACHE_MAX_GB:-20}
 AGENTBOX_LIFEOS=${AGENTBOX_LIFEOS:-on}
 AGENTBOX_LIFEOS_INSTALL=${AGENTBOX_LIFEOS_INSTALL:-on}
 AGENTBOX_LIFEOS_INSTALL_TIMEOUT=${AGENTBOX_LIFEOS_INSTALL_TIMEOUT:-300}
@@ -265,7 +270,7 @@ export AGENTBOX_HERDR_SESSION AGENTBOX_MAX_LIVE_AGENTS AGENTBOX_PRUNE_MANIFEST
 # background subshell (so SIGTERM is handled at once, not after a 90 s agent start).
 HERD_PANES=$AGENTBOX_RUNTIME_DIR/herd-panes
 
-herdr_pid="" tetherd_pid="" sshd_sup_pid="" lifeos_install_pid="" lifeos_pid="" netbird_pid="" nb_key="" tail_pid="" resume_pid="" stopping=0
+herdr_pid="" tetherd_pid="" sshd_sup_pid="" cache_trim_pid="" lifeos_install_pid="" lifeos_pid="" netbird_pid="" nb_key="" tail_pid="" resume_pid="" stopping=0
 
 log() { printf 'agentbox: %s\n' "$*"; }
 
@@ -1241,6 +1246,101 @@ resume_plans() {
   done <<<"$plans"
 }
 
+# --- 2d. build cache clean-up ---------------------------------------------------------
+# On a claim (agentbox-hub, agentbox-pc) the caches outlive the pod and nothing enforces a
+# size. Go drops build entries unused for five days by itself, which a busy week outgrows. So at
+# each start, over AGENTBOX_CACHE_MAX_GB, the build entries (go-build/<two hex digits>/*) go,
+# longest unused first (Go touches an entry it uses), until the folder fits. Modules and npm
+# count but stay: Go does not re-check an unpacked module, so part of one must never go.
+# In the background, as one process, so shutdown() can end it. The folder is an argument and
+# not a setting: main names the only one there is.
+start_cache_trim() {  # <folder>: an absolute path with no link anywhere in it
+  local dir=${1:-}
+  if [[ -z $dir || ( -e $dir || -L $dir ) && $(realpath -e -- "$dir" 2>/dev/null) != "$dir" ]]; then
+    log "cache: refused to clean up '$dir': not a plain absolute path"; return 0
+  fi
+  [[ -d $dir ]] || return 0
+  nice -n 19 python3 - "$dir" "$AGENTBOX_CACHE_MAX_GB" 2>/dev/null <<'PY' &
+import math, os, re, shutil, sys
+
+root, limit = sys.argv[1:]
+
+
+def say(text):
+    print("agentbox: cache: " + text, flush=True)
+
+
+def ls(path):  # never through a link
+    try:
+        with os.scandir(path) as it:
+            return list(it)
+    except OSError:  # gone, or not readable
+        return []
+
+
+def measure(entry):  # -> bytes on disk, in 4 KiB blocks, and the newest change
+    try:
+        st = entry.stat(follow_symlinks=False)
+    except OSError:
+        return 0, 0
+    size, used = -(-st.st_size // 4096) * 4096, st.st_mtime
+    if entry.is_dir(follow_symlinks=False):
+        for child in ls(entry.path):
+            more, when = measure(child)
+            size, used = size + more, max(used, when)
+    return size, used
+
+
+def main():
+    try:
+        most = float(limit) * 2**30
+    except ValueError:
+        most = 0
+    if not (math.isfinite(most) and most > 0):
+        return say("AGENTBOX_CACHE_MAX_GB is not a size in GiB; nothing cleaned up")
+    total, builds = 0, []
+    for top in ls(root):
+        if top.name != "go-build" or not top.is_dir(follow_symlinks=False):
+            total += measure(top)[0]
+            continue
+        for sub in ls(top.path):
+            if not re.fullmatch("[0-9a-f]{2}", sub.name) or not sub.is_dir(follow_symlinks=False):
+                total += measure(sub)[0]
+                continue
+            for entry in ls(sub.path):
+                size, used = measure(entry)
+                total += size
+                builds.append((used, size, entry))
+    if total <= most:
+        return
+    before, removed = total, 0
+    for used, size, entry in sorted(builds, key=lambda b: b[:2]):
+        if total <= most:
+            break
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path)
+            else:
+                os.unlink(entry.path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            continue
+        total, removed = total - size, removed + 1
+    text = f"{before / 2**30:.1f} GiB, over the {limit} GiB limit; removed {removed} oldest build entries, {total / 2**30:.1f} GiB left"
+    if total > most:
+        text += "; still over: the rest is modules and npm (README §Build cache says how to empty it)"
+    say(text)
+
+
+try:
+    main()
+except Exception as e:
+    say(f"WARNING the clean-up failed ({type(e).__name__})")
+PY
+  cache_trim_pid=$!
+}
+
 # --- 5. shutdown ---------------------------------------------------------------------
 shutdown() {  # [exit code]
   local code=${1:-0}
@@ -1250,6 +1350,7 @@ shutdown() {  # [exit code]
   local p agent deadline=$((SECONDS + AGENTBOX_STOP_TIMEOUT))
   # Still installing LifeOS: nothing else runs yet, and the next start tries again.
   if [[ -n $lifeos_install_pid ]]; then kill -TERM "$lifeos_install_pid" 2>/dev/null || true; fi
+  if [[ -n $cache_trim_pid ]]; then kill -TERM "$cache_trim_pid" 2>/dev/null || true; fi
   # A resume still in progress stops here; its plans keep their saved state. A
   # herdr call it leaves behind ends with the server below.
   if [[ -n $resume_pid ]] && kill -0 "$resume_pid" 2>/dev/null; then
@@ -1305,6 +1406,7 @@ main() {
   setup_forgejo_mcp || true
   start_sshd
   start_lifeos
+  start_cache_trim /var/cache/agentbox || true
   log "herdr Mobile Relay: not run in the pod (docs/agentbox.md, relay-in-pod)"
   : >"$HERD_PANES"
   # The subshell must not run shutdown() itself on a signal: only the parent does.

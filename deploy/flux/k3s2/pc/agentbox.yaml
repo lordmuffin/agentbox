@@ -1,0 +1,22 @@
+# agentbox-pc: the coding satellite of the Tether hub on Andrew's gaming PC, in its own tenant and
+# namespace `agentbox-pc` (homelab-gitops docs/flux-tenants.md). Applied by the tenant entry
+# flux-tenant in that namespace, from the branch the platform stub
+# clusters/k3s2/tenants/agentbox-pc.yaml names (deploy/PLATFORM-HANDOFF.md §PC instance).
+#
+# Named agentbox-pc, never agentbox, for the reason in ../hub/agentbox.yaml. No lab entry: it
+# follows the live channel's image, so it takes each release when agentbox-hub does.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: agentbox-pc
+spec:
+  serviceAccountName: flux-tenant
+  interval: 10m0s
+  timeout: 5m0s
+  path: ./deploy/k8s/agentbox-pc
+  prune: true
+  # A leaf: nothing dependsOn it (homelab-gitops docs/flux-worker-budget.md).
+  wait: false
+  sourceRef:
+    kind: GitRepository
+    name: flux-tenant

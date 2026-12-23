@@ -14,17 +14,20 @@ deploy/
   flux/k3s2/lab/     entry: Kustomization agentbox -> k8s/agentbox-lab  (k3s2 once prod runs live)
   flux/prod/live/    entry: Kustomization agentbox -> k8s/agentbox-prod
   flux/k3s2/hub/     entry: Kustomization agentbox-hub -> k8s/agentbox-hub  (the second instance)
+  flux/k3s2/pc/      entry: Kustomization agentbox-pc -> k8s/agentbox-pc    (the third, on the gaming PC)
   k8s/base/          every namespaced object, no namespace
-  k8s/components/    kubectl-readonly, alerts (k3s2 only); image-live, image-lab (the channel pins)
+  k8s/components/    kubectl-readonly, alerts (k3s2 only); image-live, image-lab (the channel pins);
+                     satellite (what agentbox-hub and agentbox-pc share)
   k8s/agentbox/      k3s2, live channel
   k8s/agentbox-lab/  k3s2, lab channel: the same instance, the lab image
   k8s/agentbox-prod/ prod, live channel; values.yaml and egress.yaml hold every prod difference
   k8s/agentbox-hub/  k3s2, namespace agentbox-hub: a satellite of the Tether hub (see Hub instance)
+  k8s/agentbox-pc/   k3s2, namespace agentbox-pc: the same satellite on Andrew's gaming PC (see PC instance)
   channel.py         the image input key and the pin, for the workflows
 ```
 
-There is one **live** agentbox per cluster, in namespace `agentbox`, plus on k3s2 a second
-instance of another kind, `agentbox-hub` (§Hub instance). On k3s2 the live and lab
+There is one **live** agentbox per cluster, in namespace `agentbox`, plus on k3s2 two
+instances of another kind, `agentbox-hub` (§Hub instance) and `agentbox-pc` (§PC instance). On k3s2 the live and lab
 overlays are the same instance with a different image, and both entries name their
 Kustomization `agentbox`, so moving the k3s2 stub between channels changes a path and
 prunes nothing.
@@ -34,7 +37,8 @@ prunes nothing.
 A second instance on k3s2, in namespace `agentbox-hub`, running as a **satellite** of the
 multi-tenant Tether hub (`https://tetherd-hub.apj.dev`). It is its own Flux tenant
 (`deploy/flux/k3s2/hub/`, Kustomization `agentbox-hub`, overlay `deploy/k8s/agentbox-hub/`)
-and shares only `deploy/k8s/base/` and the live image component with the live instance. The
+and shares only `deploy/k8s/base/` and the live image component with the live instance. What
+makes it a satellite is in `deploy/k8s/components/satellite/`, shared with `agentbox-pc`. The
 live instance's three overlays render exactly as before; `tests/deploy` pins that.
 
 **Why a second namespace and not a second StatefulSet.** The base's names are not
@@ -52,7 +56,12 @@ ClusterRole or binding** (no kubectl-readonly component), **no StorageClass or P
 domain). Sized 250m/3Gi requested, 4 CPU/10Gi limit, because agent-a has 13.8Gi allocatable and
 8.5Gi requested already. Home: 40Gi `local-path`.
 
-**What a satellite keeps and drops** (`k8s/agentbox-hub/`):
+**Saved builds survive a restart.** The Go and npm caches (`/var/cache/agentbox`) are on a claim of
+their own, `agentbox-cache` (20Gi `local-path`, `k8s/agentbox-hub/cache-pvc.yaml`), not on the
+base's emptyDir. It is out of the backups (the volume is still named `cache`), Flux never prunes it,
+and emptying it is always safe: README §Build cache says how, and how its size is kept down.
+
+**What a satellite keeps and drops** (`k8s/components/satellite/`):
 
 | Kept | Why |
 |---|---|
@@ -64,6 +73,7 @@ domain). Sized 250m/3Gi requested, 4 CPU/10Gi limit, because agent-a has 13.8Gi 
 | Gemini CLI and Antigravity | in the image; the egress list has the hosts they need |
 | git ssh key, known hosts, Forgejo token, registry pull | clone, push, `fj`, image pull |
 | optional Anthropic API key | otherwise a login made in the pod |
+| the Go and npm caches, on a claim instead of an emptyDir | the first Go build after a restart took over 10 minutes |
 | the PDB, the PriorityClass | a drain does not evict a turn mid-flight, as on the live instance |
 
 | Dropped | Why |
@@ -87,7 +97,7 @@ the 1Password token (`tetherd secret`) and the exe.dev key. `HUB_WITHOUT` in
 `tests/deploy/test_agentbox.py` holds the full list, hub-only settings included, and a test
 fails when the overlay drops or turns off anything else.
 
-**Egress** (`k8s/agentbox-hub/egress.yaml`): Anthropic, Go modules, npm, GitHub, the Google
+**Egress** (`k8s/components/satellite/egress.yaml`): Anthropic, Go modules, npm, GitHub, the Google
 APIs (Gemini CLI), Antigravity, Traefik `:8443` (git.apj.dev, tetherd-hub.apj.dev and
 litellm-proxy.lab.apj.dev), Forgejo ssh `:2222`, Loki. Not Forgejo upstream, superlogical or
 Traefik `:8444`. The hub's address
@@ -153,6 +163,52 @@ instance. One is not prefixed: `lifeos-user-readonly-deploy-key`, whose name hom
 
 No NetBird item, litellm key, op service account, VAPID, seal, app-session or lifeos push key.
 `PLATFORM-HANDOFF.md` §Hub instance has the same list with the platform side.
+
+## PC instance: agentbox-pc
+
+The second coding satellite of the Tether hub, in namespace `agentbox-pc` on Andrew's gaming PC
+(`andrew-gamingpc`), because agentbox-hub has no CPU left for a third session. Its own Flux tenant
+(`deploy/flux/k3s2/pc/`, Kustomization `agentbox-pc`, overlay `deploy/k8s/agentbox-pc/`), on the live
+channel, so it takes each release when agentbox-hub does. It does not exist until the platform's
+stub is unsuspended (`PLATFORM-HANDOFF.md` §PC instance).
+
+It is the same machine as agentbox-hub: everything §Hub instance says about what a satellite keeps
+and drops, its egress and its saved builds holds here, and a test fails on any difference but these:
+
+| | agentbox-hub | agentbox-pc |
+|---|---|---|
+| Node | `lxc-k3s2-agent-a`, on the critical-stateful allowlist | `andrew-gamingpc`, deliberately not on it (a written exception, homelab-gitops `docs/node-scheduling.md`) |
+| Requests, limits | 250m/3Gi, 4 CPU/10Gi | 2 CPU/3Gi, 4 CPU/6Gi. The request keeps the sessions' share beside up to six Forgejo runners with 4 CPUs each |
+| Home, saved builds | 40Gi, 20Gi | 20Gi, 15Gi (`AGENTBOX_CACHE_MAX_GB=15`): the disk is shared with games |
+| Name at the hub | `agentbox-hub` | `agentbox-pc`, in the hub's own `TETHER_SATELLITES` |
+| LifeOS personal files | a copy of Andrew's | LifeOS's blank ones; nothing of the copy is in this overlay |
+
+**While Andrew plays.** The pod tolerates no `gaming` taint: a running pod is not evicted, but one
+that restarts then waits (Pending) until he stops. The node's permanent taint is only a preference
+and does not keep it away.
+
+**The first start** installs LifeOS: a few minutes and about 1.1 GB of the home. Then sign Claude in
+once in the pod.
+
+**The home is replaceable by design.** It is on the PC's own disk (`local-path`). **Sessions here
+commit and push often.** Lost with the PC: work that was not pushed (uncommitted files, local
+branches, worktrees), session transcripts and herd plans, the Claude login, what LifeOS learned
+here, tetherd's own database, and the saved builds. Everything else is made again by the first
+start and a clone. Keep nothing here that exists nowhere else.
+
+### 1Password items for agentbox-pc
+
+Each is its own, prefixed `agentbox-pc-`, in vault HomeLab, made by hand; none is shared with
+agentbox-hub or the live instance. Secret names and fields are as for agentbox-hub.
+
+| Item (field) | Required | Value |
+|---|---|---|
+| `agentbox-pc-tether-hmac` (`key`) | yes | **new**, `openssl rand -hex 32` |
+| `agentbox-pc-tether-hub-secret` (`secret`) | no, without it: not a satellite | **new**, `openssl rand -hex 32`; the hub reads the same item |
+| `agentbox-pc-registry-pull` (`.dockerconfigjson`) | yes | a `read:package` token |
+| `agentbox-pc-forgejo-token` (`token`) | yes | a new token |
+| `agentbox-pc-git-ssh` (`private-key`) | no, without it: no git over ssh, so no push that way | **new** key, public half added in Forgejo |
+| `agentbox-pc-anthropic-api-key` (`credential`) | no | new, or none: a login made once in the pod |
 
 ## Release flow
 

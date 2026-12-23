@@ -1,0 +1,179 @@
+# The satellite settings, and everything of the hub-shaped pod that goes (strategic merge
+# patch on ../../base's StatefulSet; every `$patch: delete` names what it removes).
+#
+# THE SATELLITE (tether docs/federation.md, federation-sessions.md, multi-tenant.md):
+#   TETHER_HUB_URL         the hub, https:// and a host, no path
+#   TETHER_HUB_SECRET_FILE the secret both sides hold (each overlay's own item)
+#   TETHER_SATELLITE_NAME  the name the hub knows this machine by, set by each overlay
+#   TETHER_HUB_SESSIONS    lets the hub reach this machine's sessions: terminals, spaces
+#                          and New session in the hub's PWA. Off, this would be an approvals
+#                          relay with no way to start work here. It gives whoever can sign in
+#                          to the owning tenant a shell here, which is what the machine is for.
+# TETHER_SATELLITES stays UNSET (a tetherd is never both; entrypoint.sh lets it win).
+# TETHER_TENANCY is gone too: a satellite is never multi, it takes its tenant from the hub.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: agentbox
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: tsf-bench-init
+          $patch: delete
+        - name: lifeos-user-push
+          $patch: delete
+      containers:
+        - name: agentbox
+          # No listener, so no readiness probe (it dialled 7443); the port and the Reloader
+          # annotation go in no-listener.yaml.
+          readinessProbe: null
+          env:
+            # --- the satellite -----------------------------------------------------
+            - name: TETHER_HUB_URL
+              value: https://tetherd-hub.apj.dev
+            - name: TETHER_HUB_SECRET_FILE
+              value: /run/secrets/agentbox/tether-hub/secret
+            # TETHER_SATELLITE_NAME: in each overlay's satellite.yaml, and never left out: tetherd
+            # would then use the host name, `agentbox-0`, which is another satellite's.
+            - name: TETHER_HUB_SESSIONS
+              value: "true"
+            # Web Push is tetherd's default notifier and it wants a subject; the hub shows
+            # this machine's pushes on its own devices, this is only the contact URL.
+            - name: TETHER_WEBPUSH_SUBJECT
+              value: https://tetherd-hub.apj.dev
+            # --- off here ----------------------------------------------------------
+            - name: AGENTBOX_SSHD
+              value: "off"
+            - name: AGENTBOX_NETBIRD
+              value: "off"
+            # Only LifeOS's BACKGROUND JOBS (dashboard, activity capture, nightly model calls).
+            # LifeOS itself is installed here, as on every agentbox (entrypoint.sh
+            # install_lifeos), and every session has it. The jobs stay on agentbox-0 alone, so
+            # they neither run twice on one Claude login nor load a 4 CPU pod.
+            - name: AGENTBOX_LIFEOS
+              value: "off"
+            # --- on here -----------------------------------------------------------
+            # Registers `tetherd mcp` with claude as "tether". The image already defaults
+            # to 1 (entrypoint.sh); set explicitly so the hub's pod spec states it.
+            - name: AGENTBOX_TETHER_MCP
+              value: "1"
+            # --- hub-only settings, gone -------------------------------------------
+            - name: TETHER_TENANCY
+              $patch: delete
+            - name: TETHER_SATELLITES
+              $patch: delete
+            - name: POD_IP
+              $patch: delete
+            - name: TETHER_PROXY_CERT
+              $patch: delete
+            - name: TETHER_PROXY_KEY
+              $patch: delete
+            - name: TETHER_PROXY_CLIENT_CA
+              $patch: delete
+            - name: TETHER_ALLOWED_USERS
+              $patch: delete
+            - name: TETHER_WEBPUSH_KEY
+              $patch: delete
+            - name: TETHER_APP_OIDC_ISSUER
+              $patch: delete
+            - name: TETHER_APP_OIDC_CLIENT_ID
+              $patch: delete
+            - name: TETHER_APP_SESSION_KEY_FILE
+              $patch: delete
+            # Suggestions, Jev and the TSF classifier all run on the lab litellm-proxy
+            # with agentbox's own key; they are features of the tetherd that serves the PWA.
+            # TETHER_LITELLM_URL stays, as in base: it only offers "LiteLLM (local models)" in
+            # New session, Traefik :8443 reaches it, and no key comes with it.
+            - name: TETHER_SUGGEST_URL
+              $patch: delete
+            - name: TETHER_SUGGEST_MODEL
+              $patch: delete
+            - name: TETHER_SUGGEST_KEY_FILE
+              $patch: delete
+            - name: TETHER_JEV_URL
+              $patch: delete
+            - name: TETHER_JEV_KEY_FILE
+              $patch: delete
+            # The ticket-to-merge pipeline and the arena are the hub's and Andrew's.
+            - name: TETHER_TSF
+              $patch: delete
+            - name: TETHER_INGRESS_SECRET_FILE
+              $patch: delete
+            - name: TETHER_TSF_CLASSIFIER_URL
+              $patch: delete
+            - name: TETHER_TSF_CLASSIFIER_MODEL
+              $patch: delete
+            - name: TETHER_TSF_CLASSIFIER_KEY_FILE
+              $patch: delete
+            - name: TETHER_TSF_CLASSIFIER_TIMEOUT
+              $patch: delete
+            - name: TETHER_TSF_REPOS
+              $patch: delete
+            - name: TETHER_TSF_BUILD_CMD
+              $patch: delete
+            - name: TETHER_TSF_BENCH_REPO
+              $patch: delete
+            - name: TETHER_ARENA
+              $patch: delete
+          volumeMounts:
+            - mountPath: /run/secrets/agentbox/tether-hub
+              name: tether-hub
+              readOnly: true
+            - mountPath: /run/secrets/agentbox/tetherd-server
+              $patch: delete
+            - mountPath: /run/secrets/agentbox/tether-vapid
+              $patch: delete
+            - mountPath: /run/secrets/agentbox/tether-app-session
+              $patch: delete
+            - mountPath: /run/secrets/agentbox/tether-seal
+              $patch: delete
+            - mountPath: /run/secrets/agentbox/tether-satellites/andrew-gamingpc
+              $patch: delete
+            - mountPath: /run/secrets/agentbox/tether-ingress
+              $patch: delete
+            - mountPath: /run/secrets/agentbox/litellm-proxy-key
+              $patch: delete
+            - mountPath: /run/secrets/agentbox/netbird
+              $patch: delete
+            - mountPath: /etc/agentbox/ssh
+              $patch: delete
+      volumes:
+        # Saved builds: the overlay's claim (cache-pvc.yaml), not the base's emptyDir. The name stays
+        # `cache`, which the base's Velero annotation leaves out of the backups.
+        - name: cache
+          emptyDir: null
+          persistentVolumeClaim:
+            claimName: agentbox-cache
+        - name: tether-hub
+          secret:
+            secretName: agentbox-tether-hub-secret
+            defaultMode: 0400
+            optional: true
+            items:
+              - key: secret
+                path: secret
+        - name: tetherd-server
+          $patch: delete
+        - name: tether-vapid
+          $patch: delete
+        - name: tether-app-session
+          $patch: delete
+        - name: tether-seal
+          $patch: delete
+        - name: tether-satellite-andrew-gamingpc
+          $patch: delete
+        - name: tether-ingress
+          $patch: delete
+        - name: litellm-proxy-key
+          $patch: delete
+        - name: netbird-setup-key
+          $patch: delete
+        - name: ssh-authorized-keys
+          $patch: delete
+        - name: lifeos-user-push-key
+          $patch: delete
+        - name: lifeos-user-push-script
+          $patch: delete
+        - name: tsf-bench-init-script
+          $patch: delete

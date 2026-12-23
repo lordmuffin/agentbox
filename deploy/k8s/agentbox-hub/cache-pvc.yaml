@@ -1,0 +1,24 @@
+# Go's build cache, Go's modules and npm's cache (GOCACHE, GOMODCACHE, npm_config_cache, all in
+# /var/cache/agentbox), so a restart does not cost the next session a ten-minute first build.
+# Mounted as the pod's volume `cache` in place of the base's emptyDir (satellite.yaml).
+#
+# An object of its own and not a second volumeClaimTemplate: those can't be added to a running
+# StatefulSet without deleting it. local-path, so it sits on the pod's own node, like the home.
+# 20Gi is nominal: local-path enforces no size, so the entrypoint cuts the folder back at each
+# start (AGENTBOX_CACHE_MAX_GB, README §Build cache). Don't edit the size here: local-path can't
+# resize a claim, so the apply would fail.
+#
+# prune: disabled, so a rollback to a release without this file does not delete it. Its content
+# can always be thrown away; removing the tenant for good means deleting the claim by hand.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: agentbox-cache
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 20Gi

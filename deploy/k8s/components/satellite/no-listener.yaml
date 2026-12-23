@@ -1,0 +1,10 @@
+# What a pod without a listener does not have (JSON patch on ../../base's StatefulSet).
+# Here, not in satellite.yaml, because a strategic merge cannot take a field away
+# cleanly: it leaves an annotation "null" and does not match the port.
+# The Reloader annotation is the proxy certificate's (tetherd-server-tls), the only annotation
+# on the StatefulSet itself; the port is tetherd's 7443 listener (satellite.yaml drops its
+# readiness probe).
+- op: remove
+  path: /metadata/annotations
+- op: remove
+  path: /spec/template/spec/containers/0/ports
