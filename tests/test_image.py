@@ -1489,6 +1489,28 @@ class LifeosImage(unittest.TestCase):
         self.assertRegex(text, r'echo "\$\{BUN_SHA256\}  bun\.zip" \| sha256sum -c -')
         self.assertIn("bun --version", text)
 
+    def test_the_release_is_pinned_and_checked(self):
+        # v10 dropped LIFEOS_SYSTEM_PROMPT.md, which the `lifeos` command needs.
+        text = DOCKERFILE.read_text()
+        self.assertIn("ARG LIFEOS_VERSION=8.761.0\n", text)
+        self.assertIn("ARG LIFEOS_REF=fb9aef4640a73feae4c2e6483b26f58491ce2665\n", text)
+        self.assertIn("ARG LIFEOS_REPO=https://github.com/danielmiessler/LifeOS.git\n", text)
+        stage = text.split("FROM sources AS lifeos\n", 1)[1].split("\nFROM ", 1)[0]
+        self.assertIn('test "$(git -C lifeos rev-parse HEAD)" = "${LIFEOS_REF}"', stage)
+        self.assertIn('< lifeos/LifeOS/install/LIFEOS/VERSION)" = "${LIFEOS_VERSION}"', stage)
+        self.assertIn("test -f lifeos/LifeOS/install/LIFEOS/LIFEOS_SYSTEM_PROMPT.md", stage)
+
+    def test_the_release_ships_read_only_and_without_git(self):
+        text = DOCKERFILE.read_text()
+        self.assertIn("cp -r lifeos/LifeOS /out/lifeos", text)  # that directory, not the clone
+        self.assertIn("rm -rf /out/lifeos/.git", text)
+        self.assertIn("chmod -R u=rwX,go=rX /out/lifeos", text)
+        copies = [a for i, a in final_stage() if i == "COPY"]
+        (copy,) = [n for n, a in enumerate(copies) if "/opt/lifeos" in a]
+        self.assertEqual(copies[copy], "--from=lifeos /out/lifeos /opt/lifeos")  # no --chown: root's
+        herd = next(n for n, a in enumerate(copies) if a.startswith("--from=herd "))
+        self.assertLess(copy, herd, "a herd or tetherd bump must not copy it again")
+
     def test_scripts_ship_in_the_image(self):
         docker = DOCKERFILE.read_text()
         self.assertRegex(docker, r"COPY --chmod=0755 lifeos-services\.sh lifeos /opt/agentbox/")

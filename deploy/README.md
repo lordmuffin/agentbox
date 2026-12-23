@@ -59,6 +59,9 @@ domain). Sized 250m/3Gi requested, 4 CPU/10Gi limit, because agent-a has 13.8Gi 
 | herdr, herd, Claude Code, the image | that is the coding satellite |
 | tetherd, as a satellite: `TETHER_HUB_URL`, `TETHER_HUB_SECRET_FILE`, `TETHER_SATELLITE_NAME`, `TETHER_HUB_SESSIONS=true` | the hub reaches this machine's sessions over the stream it dials out |
 | tether HMAC key | tetherd will not start without its own |
+| LifeOS, installed on the first start (README §LifeOS), with Andrew's personal files (below) | every session gets its `CLAUDE.md`, skills and hooks, as on agentbox-0 |
+| `TETHER_LITELLM_URL` | offers "LiteLLM (local models)" in New session; Traefik `:8443` reaches it. No key comes with it |
+| Gemini CLI and Antigravity | in the image; the egress list has the hosts they need |
 | git ssh key, known hosts, Forgejo token, registry pull | clone, push, `fj`, image pull |
 | optional Anthropic API key | otherwise a login made in the pod |
 | the PDB, the PriorityClass | a drain does not evict a turn mid-flight, as on the live instance |
@@ -69,18 +72,55 @@ domain). Sized 250m/3Gi requested, 4 CPU/10Gi limit, because agent-a has 13.8Gi 
 | `TETHER_TENANCY=multi`, seal key, app sign-in (`TETHER_APP_*`, session key), `TETHER_ALLOWED_USERS`, VAPID key | hub-only; a satellite is never multi and the hub signs people in and pushes |
 | `TETHER_SATELLITES` and the `andrew-gamingpc` item | a tetherd is never both hub and satellite; this is the hub's list |
 | TSF (`TETHER_TSF*`, ingress secret, the bench init container) and `TETHER_ARENA` | the ticket pipeline is the hub's; the arena is Andrew's experiment. The `tether` MCP server (`tetherd mcp`) is no longer tied to the arena: the entrypoint registers it whenever tetherd starts, so this pod has it |
-| suggestions, Jev, `TETHER_LITELLM_URL` and the litellm key | features of the tetherd that serves the PWA |
+| suggestions, Jev and the litellm key | features of the tetherd that serves the PWA |
 | sshd, the authorized-keys ConfigMap, `agentbox-ssh-pc` ServiceAccount/Role/RoleBinding | no PC ssh path |
 | NetBird and its key | puts the pod on the prod overlay network; not wanted for a satellite |
-| lifeos-user-push sidecar, `AGENTBOX_LIFEOS=off` | Andrew's own LifeOS backup |
+| lifeos-user-push sidecar | the backup of Andrew's LifeOS files is agentbox-0's job |
+| LifeOS's background jobs (`AGENTBOX_LIFEOS=off`): dashboard, activity capture, nightly model calls | they run on agentbox-0 alone, so not twice on one Claude login, and add no load to this 4 CPU pod |
 | kubectl-readonly and alerts components | no cluster read for this pod; the alerts are k3s2-live's |
 | the tether-mcp sidecar | this repo's base has none (the live pod's comes from the unmigrated homelab-gitops StatefulSet), so there was nothing to strip |
 
-**Egress** (`k8s/agentbox-hub/egress.yaml`): Anthropic, Go modules, npm, GitHub, Traefik
-`:8443` (git.apj.dev and tetherd-hub.apj.dev), Forgejo ssh `:2222`, Loki. Not the Google
-APIs, Antigravity, Forgejo upstream, superlogical or Traefik `:8444`. The hub's address
+**Left out on purpose.** An agent session should find the same setup here as on agentbox-0.
+These are access rights or jobs, not setup, so this machine does without them: the
+ticket-to-merge factory (TSF), the lifeos-user backup push, NetBird, sshd, read-only kubectl,
+the 1Password token (`tetherd secret`) and the exe.dev key. `HUB_WITHOUT` in
+`tests/deploy/test_agentbox.py` holds the full list, hub-only settings included, and a test
+fails when the overlay drops or turns off anything else.
+
+**Egress** (`k8s/agentbox-hub/egress.yaml`): Anthropic, Go modules, npm, GitHub, the Google
+APIs (Gemini CLI), Antigravity, Traefik `:8443` (git.apj.dev, tetherd-hub.apj.dev and
+litellm-proxy.lab.apj.dev), Forgejo ssh `:2222`, Loki. Not Forgejo upstream, superlogical or
+Traefik `:8444`. The hub's address
 192.168.10.20:443 is not a rule of its own: kube-router matches after DNAT, so the VIP never
 matches; the Traefik `:8443` rule is what admits it, as it does git.apj.dev.
+
+**Andrew's personal LifeOS files are on this machine.** agentbox-hub starts with a copy of
+`~/.config/LIFEOS/USER` from agentbox-0, taken from its backup repository
+`lordmuffin/lifeos-user` (agentbox-0 pushes there every hour). No other agentbox gets it: a new
+install anywhere else has LifeOS's blank files.
+
+- The init container `lifeos-user-copy` (`k8s/agentbox-hub/lifeos-user-copy-configmap.yaml`)
+  refreshes the copy **at each start, not in between**, with a read-only key, in at most a
+  minute. Whatever goes wrong, it logs one line, changes nothing and lets the pod start.
+- It never pushes. **What LifeOS learns here stays on this machine** and does not go back to
+  agentbox-0: before each refresh, local changes are committed to a branch
+  `hub-local-<date>-<time>` in that directory (the newest 20 are kept), and then `main` is reset.
+  A directory that is not a clone of that repository is moved to `USER.before-copy-<date>-<time>`
+  beside it, never deleted.
+- **Every agent running here can read these files.**
+
+This overlay was written for a machine other people's agents run in. So **take the copy out
+before anyone else gets access to it**:
+
+1. Set `LIFEOS_USER_COPY` to `off` on the init container in `k8s/agentbox-hub/satellite.yaml` and
+   release. That stops the refresh, but leaves the files already copied.
+2. Then remove them by hand, in the pod: `rm -rf ~/.config/LIFEOS/USER
+   ~/.config/LIFEOS/USER.before-copy-*`. The directory holds the whole history, local branches
+   included. Delete the read-only deploy key on `lordmuffin/lifeos-user` too. To give LifeOS blank
+   files again, run `/LifeOS setup` in Claude Code.
+
+Notes agents made from these files elsewhere (session transcripts under `~/.claude/projects`,
+for example) are not removed by this.
 
 **The satellite's name.** A multi-tenant hub names a Computer's wire satellite
 `<name>.<tenant id>` (tether docs/multi-tenant.md, computers.md §Tenants): `agentbox-hub.<12
@@ -98,7 +138,8 @@ secret exists the entrypoint logs "satellite off" and runs a plain tetherd.
 ### Secrets and 1Password items for agentbox-hub
 
 Each item is its own, prefixed `agentbox-hub-`, in vault HomeLab; none is shared with the live
-instance. Items are made by hand (nothing here creates them).
+instance. One is not prefixed: `lifeos-user-readonly-deploy-key`, whose name homelab-gitops
+`docs/lifeos-user-backup.md` sets. It is read-only and the live instance does not use it. Items are made by hand (nothing here creates them).
 
 | Item (field) | Secret in `agentbox-hub` | Required | Value |
 |---|---|---|---|
@@ -108,8 +149,9 @@ instance. Items are made by hand (nothing here creates them).
 | `agentbox-hub-forgejo-token` (`token`) | `agentbox-forgejo-token` | yes | new token recommended; the live one is `lordmuffin`'s |
 | `agentbox-hub-git-ssh` (`private-key`) | `agentbox-git-ssh` | no | **new** key, public half added in Forgejo |
 | `agentbox-hub-anthropic-api-key` (`credential`) | `agentbox-anthropic-api-key` | no | new, or none: a subscription login made once in the pod |
+| `lifeos-user-readonly-deploy-key` (`private-key`) | `agentbox-lifeos-user-readonly` | no, without it: LifeOS's blank files | **new** SSH key, public half a **read-only** deploy key on `lordmuffin/lifeos-user`; never the key of the hourly push |
 
-No NetBird item, litellm key, op service account, VAPID, seal, app-session or lifeos push.
+No NetBird item, litellm key, op service account, VAPID, seal, app-session or lifeos push key.
 `PLATFORM-HANDOFF.md` §Hub instance has the same list with the platform side.
 
 ## Release flow
@@ -151,6 +193,7 @@ lints. The deploy branches are the only place CI writes a pin.
   parity with today's k3s2 objects, the overlays and the channel pins. Set
   `HOMELAB_GITOPS=<checkout>` (and have `kustomize` on PATH) to run the ones that read
   platform files; they skip otherwise.
+  `test_lifeos_user_copy.py` runs agentbox-hub's copy script against local repositories.
 - `.forgejo/workflows/tenant.yml`: homelab-gitops' `scripts/flux_tenant_lint` for k3s2
   and prod, then `tests/deploy/` against homelab-gitops pinned at `HOMELAB_GITOPS_SHA`.
   Bump that SHA on purpose. It runs on pull requests (and by hand), not on a push to `main`:

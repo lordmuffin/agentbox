@@ -64,11 +64,9 @@
 # Removed here, not in satellite.yaml, because a strategic merge cannot take a field away
 # cleanly: it leaves an annotation "null" and does not match the port.
 # The Reloader annotation is the proxy certificate's (tetherd-server-tls), the only annotation
-# on the StatefulSet itself; the port and readiness probe are tetherd's 7443 listener; both
-# init containers are deleted in satellite.yaml and leave an empty list.
+# on the StatefulSet itself; the port and readiness probe are tetherd's 7443 listener. The
+# base's two init containers are deleted in satellite.yaml, which adds this pod's one.
 - op: remove
   path: /metadata/annotations
 - op: remove
   path: /spec/template/spec/containers/0/ports
-- op: remove
-  path: /spec/template/spec/initContainers

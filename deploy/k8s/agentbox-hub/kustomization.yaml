@@ -2,7 +2,7 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 # agentbox-hub: a second agentbox on k3s2, a SATELLITE of the multi-tenant Tether hub
 # (https://tetherd-hub.apj.dev, homelab-gitops apps/services/tetherd-hub/). Applied by
-# deploy/flux/k3s2/hub/. A coding satellite only: herdr, herd, Claude Code and a tetherd
+# deploy/flux/k3s2/hub/. A coding satellite only: herdr, herd, the agents and a tetherd
 # that dials OUT to the hub. It is its own Flux tenant in its own namespace, beside the live
 # instance (namespace agentbox), which none of this touches.
 #
@@ -24,12 +24,17 @@ kind: Kustomization
 #   the first patches below: objects a satellite has no use for, deleted
 #   egress.yaml    a shorter egress allowlist
 #   the patches below: every 1Password item is its OWN item, prefixed agentbox-hub-
+#                  (one exception, onepassworditem-lifeos-user-readonly.yaml)
+#   lifeos-user-copy-configmap.yaml  ANDREW'S PERSONAL LifeOS files, copied in at each start.
+#                  Take them out before anyone else gets access (deploy/README.md §Hub instance)
 # No kubectl-readonly and no alerts components. The image is the live channel's, like
 # k3s2's live overlay.
 namespace: agentbox-hub
 resources:
   - ../base
   - onepassworditem-tether-hub-secret.yaml
+  - onepassworditem-lifeos-user-readonly.yaml
+  - lifeos-user-copy-configmap.yaml
 components:
   - ../components/image-live
 patches:

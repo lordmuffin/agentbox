@@ -1371,7 +1371,65 @@ HUB_ITEMS = {
     "agentbox-forgejo-token": ("agentbox-hub-forgejo-token", False),
     "agentbox-git-ssh": ("agentbox-hub-git-ssh", True),
     "agentbox-anthropic-api-key": ("agentbox-hub-anthropic-api-key", True),
+    "agentbox-lifeos-user-readonly": ("lifeos-user-readonly-deploy-key", True),
 }
+# The one item without the agentbox-hub- prefix: homelab-gitops docs/lifeos-user-backup.md
+# names it. Read-only, and the live render does not use it.
+HUB_UNPREFIXED_ITEMS = {"lifeos-user-readonly-deploy-key"}
+# Everything the live pod has and the hub instance does not, with the reason. An agent session
+# must find the same setup on both machines, so what is NOT here may not be missing or off
+# there: either give agentbox-hub the setting too, or add it here and to deploy/README.md
+# §Hub instance ("Left out on purpose").
+HUB_WITHOUT = {
+    "env": {
+        **dict.fromkeys(("TETHER_PROXY_CERT", "TETHER_PROXY_KEY", "TETHER_PROXY_CLIENT_CA", "POD_IP"), "no listener"),
+        **dict.fromkeys(("TETHER_TENANCY", "TETHER_SATELLITES", "TETHER_ALLOWED_USERS", "TETHER_WEBPUSH_KEY",
+                         "TETHER_APP_OIDC_ISSUER", "TETHER_APP_OIDC_CLIENT_ID", "TETHER_APP_SESSION_KEY_FILE"),
+                        "only a hub has these"),
+        **dict.fromkeys(("TETHER_SUGGEST_URL", "TETHER_SUGGEST_MODEL", "TETHER_SUGGEST_KEY_FILE",
+                         "TETHER_JEV_URL", "TETHER_JEV_KEY_FILE"), "features of the tetherd that serves the PWA"),
+        **dict.fromkeys(("TETHER_TSF", "TETHER_INGRESS_SECRET_FILE", "TETHER_TSF_CLASSIFIER_URL",
+                         "TETHER_TSF_CLASSIFIER_MODEL", "TETHER_TSF_CLASSIFIER_KEY_FILE",
+                         "TETHER_TSF_CLASSIFIER_TIMEOUT", "TETHER_TSF_REPOS", "TETHER_TSF_BUILD_CMD",
+                         "TETHER_TSF_BENCH_REPO", "TETHER_ARENA"), "the ticket-to-merge factory and the arena"),
+        "KUBECONFIG": "read-only kubectl",
+    },
+    "off": {
+        "AGENTBOX_SSHD": "sshd",
+        "AGENTBOX_NETBIRD": "NetBird",
+        "AGENTBOX_LIFEOS": "LifeOS's background jobs run on agentbox-0 alone; LifeOS itself is installed",
+    },
+    # Set on both, to another value.
+    "changed": {"TETHER_WEBPUSH_SUBJECT": "the hub's own address"},
+    "mounts": {
+        "/run/secrets/agentbox/tetherd-server": "no listener",
+        **dict.fromkeys(("/run/secrets/agentbox/tether-vapid", "/run/secrets/agentbox/tether-app-session",
+                         "/run/secrets/agentbox/tether-seal",
+                         "/run/secrets/agentbox/tether-satellites/andrew-gamingpc"), "only a hub has these"),
+        "/run/secrets/agentbox/tether-ingress": "the ticket-to-merge factory",
+        "/run/secrets/agentbox/litellm-proxy-key": "suggestions, Jev and the classifier, see env",
+        "/run/secrets/agentbox/netbird": "NetBird",
+        "/etc/agentbox/ssh": "sshd",
+        "/var/run/secrets/agentbox-reader": "read-only kubectl",
+    },
+    "init": {"tsf-bench-init": "the ticket-to-merge factory", "lifeos-user-push": "the lifeos-user backup push"},
+}
+
+
+def hub_differences(live, hub):
+    """What the live pod spec has and the hub's lacks, turns off or changes, as HUB_WITHOUT's keys."""
+    off = {"off", "false", "0", "no", ""}
+    (lc,), (hc,) = live["containers"], hub["containers"]
+    le, he = ({e["name"]: e.get("value") for e in c["env"]} for c in (lc, hc))
+    turned_off = {n for n, v in he.items()
+                  if str(v).lower() in off and (n not in le or str(le[n]).lower() not in off)}
+    paths = [{m["mountPath"] for m in c["volumeMounts"]} for c in (lc, hc)]
+    inits = [{c["name"] for c in p.get("initContainers", [])} for p in (live, hub)]
+    return {"env": set(le) - set(he), "off": turned_off,
+            "changed": {n for n in set(le) & set(he) if le[n] != he[n]} - turned_off,
+            "mounts": paths[0] - paths[1], "init": inits[0] - inits[1]}
+
+
 # tether/entrypoint.sh: a DNS label, or the <label>.<tenant id> a multi-tenant hub's
 # Computers sheet shows (tether internal/events.OriginPattern).
 SATELLITE_NAME = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]{1,12})?$")
@@ -1462,7 +1520,8 @@ class HubInstance(unittest.TestCase):
         gone = ("TETHER_PROXY_", "TETHER_APP_", "TETHER_TSF", "TETHER_SUGGEST_", "TETHER_JEV_",
                 "TETHER_LITELLM_", "TETHER_INGRESS_", "TETHER_ARENA", "TETHER_ALLOWED_USERS", "TETHER_WEBPUSH_KEY", "POD_IP")
         for name in self.env:
-            self.assertFalse(name.startswith(gone), name)
+            if name != "TETHER_LITELLM_URL":  # an agent choice, not a hub feature; it has no key
+                self.assertFalse(name.startswith(gone), name)
         self.assertEqual(self.env["AGENTBOX_SSHD"]["value"], "off")
         self.assertEqual(self.env["AGENTBOX_NETBIRD"]["value"], "off")
         self.assertEqual(self.env["AGENTBOX_LIFEOS"]["value"], "off")
@@ -1496,10 +1555,71 @@ class HubInstance(unittest.TestCase):
 
     def test_one_container_and_nothing_a_satellite_has_no_use_for(self):
         self.assertEqual(self.c["name"], "agentbox")
-        self.assertNotIn("initContainers", self.pod)  # no tsf bench, no lifeos-user-push, no tether-mcp
-        text = yaml.safe_dump(self.objs)
+        # Exactly one: no tsf bench, no lifeos-user-push, no tether-mcp.
+        self.assertEqual([c["name"] for c in self.pod["initContainers"]], ["lifeos-user-copy"])
+        # LiteLLM's address is the one thing of it here (New session's "LiteLLM (local models)").
+        objs = copy.deepcopy(self.objs)
+        env = statefulset(objs)["spec"]["template"]["spec"]["containers"][0]["env"]
+        env.remove({"name": "TETHER_LITELLM_URL", "value": "https://litellm-proxy.lab.apj.dev"})
+        text = yaml.safe_dump(objs)
         for word in ("tether-mcp", "lifeos-user-push", "tsf-bench", "ssh-authorized-keys", "netbird", "litellm"):
             self.assertNotIn(word, text, word)
+
+    # -- Andrew's LifeOS files (test_lifeos_user_copy.py runs the script) ------------------------
+    def test_the_copy_is_the_push_containers_twin_with_a_read_only_key(self):
+        (copy_c,) = self.pod["initContainers"]
+        push = next(c for c in statefulset(build(LIVE))["spec"]["template"]["spec"]["initContainers"]
+                    if c["name"] == "lifeos-user-push")
+        for field in ("image", "securityContext", "resources"):
+            self.assertEqual(copy_c[field], push[field], field)
+        self.assertNotIn("restartPolicy", copy_c)  # it ends, and the agent container waits for it
+        self.assertEqual(copy_c["env"], [{"name": "LIFEOS_USER_COPY", "value": "on"}])
+        vols = {v["name"]: v for v in self.pod["volumes"]}
+        mounts = {m["mountPath"]: m for m in copy_c["volumeMounts"]}
+        self.assertEqual(set(mounts), {"/home/agent", "/run/agentbox", "/opt/lifeos-user-copy", "/etc/passwd",
+                                       "/run/secrets/agentbox/lifeos-user-readonly",
+                                       "/run/secrets/agentbox/git-ssh-known-hosts"})
+        key = vols[mounts["/run/secrets/agentbox/lifeos-user-readonly"]["name"]]["secret"]
+        self.assertEqual(key, {"secretName": "agentbox-lifeos-user-readonly", "defaultMode": 0o400, "optional": True,
+                               "items": [{"key": "private-key", "path": "key"}]})
+        self.assertEqual(vols["runtime"]["emptyDir"]["medium"], "Memory")  # where the 0600 copy goes
+        # The agent container never sees the key.
+        self.assertNotIn("lifeos-user-readonly-key", {m["name"] for m in self.c["volumeMounts"]})
+
+    def test_only_this_overlay_copies_the_files(self):
+        for overlay in (LIVE, LAB, PROD):
+            text = yaml.safe_dump(build(overlay))
+            for word in ("LIFEOS_USER_COPY", "lifeos-user-copy", "lifeos-user-readonly"):
+                self.assertNotIn(word, text, overlay)
+        repo = DEPLOY.parent
+        for f in (repo / "Dockerfile", repo / "entrypoint.sh", repo / "lifeos-services.sh", *BASE.glob("*.yaml")):
+            for word in ("LIFEOS_USER_COPY", "lifeos-user-copy", "lifeos-user-readonly"):
+                self.assertNotIn(word, f.read_text(), f.name)
+
+    # -- the same setup for agents on both machines ---------------------------------------------
+    def test_nothing_is_missing_or_off_that_is_not_left_out_on_purpose(self):
+        live = statefulset(build(LIVE))["spec"]["template"]["spec"]
+        diff = hub_differences(live, self.pod)
+        self.assertEqual(diff, {k: set(v) for k, v in HUB_WITHOUT.items()},
+                         "the hub differs from agentbox-0 in something HUB_WITHOUT does not list (or no longer does)")
+        for name in ("command", "args", "image", "workingDir", "envFrom"):
+            self.assertEqual(self.c.get(name), live["containers"][0].get(name), name)
+
+    def test_that_check_sees_a_setting_that_goes_away(self):
+        live = statefulset(build(LIVE))["spec"]["template"]["spec"]
+        hub = copy.deepcopy(self.pod)
+        env = hub["containers"][0]["env"]
+        env[:] = [e for e in env if e["name"] != "TETHER_LITELLM_URL"]
+        env.append({"name": "AGENTBOX_LIFEOS_INSTALL", "value": "off"})
+        diff = hub_differences(live, hub)
+        self.assertEqual(diff["env"] - set(HUB_WITHOUT["env"]), {"TETHER_LITELLM_URL"})
+        self.assertEqual(diff["off"] - set(HUB_WITHOUT["off"]), {"AGENTBOX_LIFEOS_INSTALL"})
+
+    def test_readme_lists_what_is_left_out_on_purpose(self):
+        text = (DEPLOY / "README.md").read_text().split("**Left out on purpose.**", 1)[1].split("\n\n**", 1)[0]
+        for word in ("ticket-to-merge", "lifeos-user backup push", "NetBird", "sshd", "read-only kubectl",
+                     "1Password token", "exe.dev key"):
+            self.assertIn(word, text)
 
     # -- placement ------------------------------------------------------------------------------
     def test_node_is_not_the_live_pod_nor_the_hubs_but_inside_the_allowlist(self):
@@ -1525,7 +1645,8 @@ class HubInstance(unittest.TestCase):
         live = {o["spec"]["itemPath"] for o in by_kind(build(LIVE), "OnePasswordItem")}
         self.assertFalse(live & set(items.values()))  # not one item shared with the live instance
         for path in items.values():
-            self.assertTrue(path.startswith("vaults/HomeLab/items/agentbox-hub-"), path)
+            if path.removeprefix("vaults/HomeLab/items/") not in HUB_UNPREFIXED_ITEMS:
+                self.assertTrue(path.startswith("vaults/HomeLab/items/agentbox-hub-"), path)
 
     def test_every_mounted_secret_has_its_item_and_optionality_as_documented(self):
         items = {o["metadata"]["name"] for o in by_kind(self.objs, "OnePasswordItem")}
@@ -1574,11 +1695,13 @@ class HubInstance(unittest.TestCase):
         self.assertIn(("traefik", (("TCP", 8443),)), got)
         self.assertIn(("forgejo", (("TCP", 2222),)), got)
         self.assertNotIn(("traefik", (("TCP", 8444),)), got)  # Pocket ID and the NetBird relay: not needed
-        # Fewer destinations than the live pod: no Google APIs, Antigravity, Forgejo upstream, superlogical.
+        # Fewer destinations than the live pod: no Forgejo upstream, no superlogical.
         cidrs = {p["ipBlock"]["cidr"] for r in rules for p in r["to"] if "ipBlock" in p}
-        for cidr in ("172.217.0.0/16", "173.194.0.0/16", "192.178.0.0/15", "34.111.134.1/32",
-                     "188.40.16.47/32", "64.239.109.1/32"):
+        for cidr in ("188.40.16.47/32", "64.239.109.1/32"):
             self.assertNotIn(cidr, cidrs)
+        for cidr in ("172.217.0.0/16", "173.194.0.0/16", "192.178.0.0/15",  # Gemini CLI
+                     "34.111.134.1/32", "34.143.72.0/21"):  # Antigravity
+            self.assertIn(cidr, cidrs)
         self.assertIn("160.79.104.0/23", cidrs)  # Claude Code
 
 

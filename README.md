@@ -293,10 +293,55 @@ time, and the entrypoint closes those duplicates, keeping the newest.
 
 ## LifeOS
 
-LifeOS lives on the PVC (`~/.claude`, with its USER tree at `~/.config/LIFEOS/USER`) and is
-installed by running `/LifeOS setup` in Claude Code in the pod. The image provides only what
-the PVC can't: bun (`BUN_VERSION`, sha256-checked, `/usr/local/bin/bun`), the `lifeos`
-command and `lifeos-services.sh`.
+Every agentbox has [LifeOS](https://github.com/danielmiessler/LifeOS), also one that starts on
+an empty home volume. The image carries its release, v8.761.0, read-only in `/opt/lifeos`
+(`LIFEOS_VERSION` and `LIFEOS_REF` in the Dockerfile), with bun (`BUN_VERSION`,
+sha256-checked, `/usr/local/bin/bun`), the `lifeos` command and `lifeos-services.sh`. LifeOS
+itself lives on the volume: `~/.claude`, with the personal files at `~/.config/LIFEOS/USER`.
+A new install gets LifeOS's blank ones, except on agentbox-hub: that machine starts with a copy
+of Andrew's and refreshes it at each start ([deploy/README.md](deploy/README.md) §Hub instance,
+also for how to take it out).
+
+**Installing.** On start, before the Claude hooks step, the entrypoint's `install_lifeos` looks
+at `~/.claude/LIFEOS/VERSION`:
+
+- There: nothing is installed or changed, whoever installed it. When it is not the image's
+  version, both are logged.
+- Missing: it runs LifeOS's own installer (`InstallAll.ts --yes --json`) for at most 300 s
+  (`AGENTBOX_LIFEOS_INSTALL_TIMEOUT`). The installer fetches npm packages, so it needs
+  registry.npmjs.org, and it takes about 1.1 GB of the volume. No package's install script runs.
+- Any failure is one log line and the pod starts without LifeOS (or with part of it); the next
+  start tries again. `~/.local/state/agentbox/lifeos-install.started` marks an unfinished
+  install, `lifeos-install.done` one this step finished. A VERSION with neither was put there
+  by hand.
+
+`AGENTBOX_LIFEOS_INSTALL=off` skips the step. It is not `AGENTBOX_LIFEOS`, which is about the
+background services below. Every line is `agentbox: lifeos-install: ...`.
+
+**Approvals.** LifeOS ships a long `permissions.allow` list (`sed`, `mv`, `git commit`,
+WebFetch, edits under `~/.claude` and more) that would run without a Tether approval. On an
+install the entrypoint made, `lifeos_approvals` keeps it out at every start: from
+`~/.claude/settings.json`, and, because LifeOS's SessionStart hook rebuilds that file, from
+LifeOS's `settings.system.json` and through `USER/CONFIG/settings.user.json`, whose
+`permissions.allow` it sets to `{"__merge": "remove"}` (or to this machine's own entries, when
+it has any). LifeOS's deny and ask lists stay. The deny list applies to agents here too: it
+refuses `python3 -c`, `perl -e` and a force push to main, for example. An install made by hand
+keeps the permissions it has.
+
+**Upgrading** is never automatic: an image with another version only logs both. To do it on
+purpose, back up `~/.claude` and `~/.config/LIFEOS`, then run `/LifeOS setup` in Claude Code, or
+the image's release in a shell in the pod:
+
+    d=$(mktemp -d); printf '[install]\nignoreScripts = true\n' >"$d/.bunfig.toml"
+    XDG_CONFIG_HOME=$d bun /opt/lifeos/Tools/InstallAll.ts --yes --mode upgrade --skill-root /opt/lifeos \
+      --components statusline,tooltips,spinnerverbs,agents,commands,workflows \
+      --decline-services pulse,pulse-menubar,deriver,conduit,conduit.insight,modelsync
+
+then restart the pod, so the approvals and Claude hooks steps run on the result. Don't take v10
+or later into the image as it is: it has no `LIFEOS_SYSTEM_PROMPT.md`, which `lifeos` needs.
+
+**Plain `claude` and `lifeos`.** Tether and herd plans start plain `claude`. It gets LifeOS's
+`CLAUDE.md`, skills and hooks, but not its system prompt: only the `lifeos` command loads that.
 
 `lifeos` (`/usr/local/bin/lifeos`) launches Claude with LifeOS's system prompt, which plain
 `claude` doesn't load; every argument goes to LifeOS's launcher (`lifeos --local`,
@@ -307,7 +352,7 @@ every start the entrypoint also links `~/.bun/bin/bun` to the image's bun when t
 has none, because LifeOS's Pulse scripts and hook resolver call bun by that path.
 
 LifeOS normally runs its core background services as systemd `--user` units, which a pod
-with the entrypoint as PID 1 can't run. So setup here declines them by label (they are
+with the entrypoint as PID 1 can't run. So the install declines them by label (they are
 recorded in `~/.claude/LIFEOS/USER/CONFIG/services.json`, so Doctor doesn't report them as
 missing) and the entrypoint runs `lifeos-services.sh` instead, once it finds
 `~/.claude/LIFEOS/PULSE/pulse.ts`:
@@ -328,14 +373,10 @@ memory. `AGENTBOX_LIFEOS=off` turns all of this off; `LIFEOS_PULSE=off` and
 `LIFEOS_JOBS=off` turn off one half. Every line is `agentbox: lifeos ...`; Pulse's own
 logs are in `~/.claude/LIFEOS/PULSE/logs/`.
 
-Two things don't follow from the image alone. Sessions launched as plain `claude` (herd
-plans, Tether) get `CLAUDE.md` but not LifeOS's system prompt; that loads only through
-`lifeos`. And Conduit's app-focus source needs macOS, so in the pod its useful source is git commits
-from the worktrees under `~/git/wt`, set in `~/.config/LIFEOS/USER/CONDUIT/config.json`.
-
-`PULSE/Desktop` (the Electron app) can't build `node-pty` here (no compiler) and isn't used;
-setup needs its packages installed with `bun install --ignore-scripts` in that directory
-first.
+Conduit's app-focus source needs macOS, so in the pod its useful source is git commits from the
+worktrees under `~/git/wt`, set in `~/.config/LIFEOS/USER/CONDUIT/config.json`. `PULSE/Desktop`
+(the Electron app) can't build `node-pty` here (no compiler) and isn't used; a setup by hand needs
+its packages installed with `bun install --ignore-scripts` in that directory first.
 
 ## Claude hooks
 
@@ -451,6 +492,8 @@ and `pg_ctl`, `tests/test_wrapper.py` the `forgejo-mcp-agentbox` wrapper and
 `tests/test_forgejo_mcp.py` the entrypoint's Forgejo MCP step (see [Forgejo MCP](#forgejo-mcp)),
 `tests/test_claude_hooks.py` its Claude hooks step and the shipped hooks block (see
 [Claude hooks](#claude-hooks); needs `jq`),
+`tests/test_lifeos_install.py` the LifeOS install and approvals steps against a fake installer,
+and, where there is a `bun`, LifeOS's own settings merge on the result (see [LifeOS](#lifeos)),
 `tests/test_op_token.py` its 1Password token step against a fake tetherd (see
 [1Password CLI](#1password-cli)), and
 `tests/test_image.py` holds the Dockerfile, entrypoint and workflows to their rules, and
