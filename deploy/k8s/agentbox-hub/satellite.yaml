@@ -36,10 +36,54 @@ spec:
           $patch: delete
         - name: lifeos-user-push
           $patch: delete
+        # Andrew's personal LifeOS files, read from their backup repository before the agent
+        # container starts (lifeos-user-copy-configmap.yaml; deploy/README.md §Hub instance).
+        # A plain init container: it ends, always with exit 0, within about a minute.
+        - name: lifeos-user-copy
+          image: alpine/git:v2.54.0
+          command: ["/bin/sh", "/opt/lifeos-user-copy/copy.sh"]
+          env:
+            # THE switch. Anything but "on" touches nothing, and leaves the files already here.
+            - name: LIFEOS_USER_COPY
+              value: "on"
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: home
+              mountPath: /home/agent
+            - name: runtime
+              mountPath: /run/agentbox
+            - name: lifeos-user-copy-script
+              mountPath: /opt/lifeos-user-copy
+              readOnly: true
+            # alpine/git has no passwd entry for uid 1000 and ssh refuses to run without one.
+            - name: lifeos-user-copy-script
+              mountPath: /etc/passwd
+              subPath: passwd
+              readOnly: true
+            - name: lifeos-user-readonly-key
+              mountPath: /run/secrets/agentbox/lifeos-user-readonly
+              readOnly: true
+            - name: git-ssh-known-hosts
+              mountPath: /run/secrets/agentbox/git-ssh-known-hosts
+              readOnly: true
       containers:
         - name: agentbox
-          # No listener, so no readiness probe (it dialled 7443); the port, the Reloader
-          # annotation and the empty initContainers list go in values.yaml.
+          # No listener, so no readiness probe (it dialled 7443); the port and the Reloader
+          # annotation go in values.yaml.
           readinessProbe: null
           env:
             # --- the satellite -----------------------------------------------------
@@ -152,6 +196,18 @@ spec:
             - mountPath: /etc/agentbox/ssh
               $patch: delete
       volumes:
+        - name: lifeos-user-readonly-key
+          secret:
+            secretName: agentbox-lifeos-user-readonly
+            defaultMode: 0400
+            optional: true
+            items:
+              - key: private-key
+                path: key
+        - name: lifeos-user-copy-script
+          configMap:
+            name: agentbox-lifeos-user-copy
+            defaultMode: 0444
         - name: tether-hub
           secret:
             secretName: agentbox-tether-hub-secret

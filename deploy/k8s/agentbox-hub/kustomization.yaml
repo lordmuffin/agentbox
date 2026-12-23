@@ -24,12 +24,17 @@ kind: Kustomization
 #   the first patches below: objects a satellite has no use for, deleted
 #   egress.yaml    a shorter egress allowlist
 #   the patches below: every 1Password item is its OWN item, prefixed agentbox-hub-
+#                  (one exception, onepassworditem-lifeos-user-readonly.yaml)
+#   lifeos-user-copy-configmap.yaml  ANDREW'S PERSONAL LifeOS files, copied in at each start.
+#                  Take them out before anyone else gets access (deploy/README.md §Hub instance)
 # No kubectl-readonly and no alerts components. The image is the live channel's, like
 # k3s2's live overlay.
 namespace: agentbox-hub
 resources:
   - ../base
   - onepassworditem-tether-hub-secret.yaml
+  - onepassworditem-lifeos-user-readonly.yaml
+  - lifeos-user-copy-configmap.yaml
 components:
   - ../components/image-live
 patches:

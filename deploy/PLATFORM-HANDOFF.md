@@ -384,7 +384,9 @@ arrives through a `OnePasswordItem` in the tenant, as the live instance's do.
 ### Secrets: the 1Password items (HomeLab vault) the namespace needs
 
 Each is its own item, prefixed `agentbox-hub-`; none is shared with the live instance (the
-overlay patches every `itemPath`; a test fails on any item the live render also reads).
+overlay patches every `itemPath`; a test fails on any item the live render also reads). The one
+without the prefix is `lifeos-user-readonly-deploy-key`, named in homelab-gitops
+`docs/lifeos-user-backup.md`.
 **Items are not created here.** The Kubernetes Secret each makes is named as in the live
 namespace, in the namespace `agentbox-hub`.
 
@@ -396,6 +398,7 @@ namespace, in the namespace `agentbox-hub`.
 | `agentbox-hub-forgejo-token` (`token`) | `agentbox-forgejo-token` | **yes** (volume not optional) | **new token recommended**, scoped to what this satellite's agents may do; the live one is `lordmuffin`'s. Reusing it works. |
 | `agentbox-hub-git-ssh` (`private-key`) | `agentbox-git-ssh` | no | **new SSH key**; its public half is added in Forgejo. Reusing the live key makes the two pods one identity. |
 | `agentbox-hub-anthropic-api-key` (`credential`) | `agentbox-anthropic-api-key` | no | **new or none**: with it Claude Code bills the API; without it the pod uses a subscription login made once inside the pod (`claude login`, stored on the home volume). That login is its own, so decide whose account. |
+| `lifeos-user-readonly-deploy-key` (`private-key`) | `agentbox-lifeos-user-readonly` | no (without it the pod starts with LifeOS's blank personal files) | **new SSH key**, its public half a **read-only** deploy key on `lordmuffin/lifeos-user`. Never `agentbox-lifeos-user-push`'s: that one can write. With it, Andrew's personal LifeOS files are copied into this pod at each start; `deploy/README.md` §Hub instance says how to take them out before anyone else gets access. |
 
 Not needed, so no item (the live instance has them): `agentbox-tether-app-session`,
 `agentbox-tether-seal`, `agentbox-tether-vapid`, `agentbox-tether-ingress`,

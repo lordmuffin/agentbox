@@ -298,7 +298,9 @@ an empty home volume. The image carries its release, v8.761.0, read-only in `/op
 (`LIFEOS_VERSION` and `LIFEOS_REF` in the Dockerfile), with bun (`BUN_VERSION`,
 sha256-checked, `/usr/local/bin/bun`), the `lifeos` command and `lifeos-services.sh`. LifeOS
 itself lives on the volume: `~/.claude`, with the personal files at `~/.config/LIFEOS/USER`.
-A new install gets LifeOS's blank ones.
+A new install gets LifeOS's blank ones, except on agentbox-hub: that machine starts with a copy
+of Andrew's and refreshes it at each start ([deploy/README.md](deploy/README.md) §Hub instance,
+also for how to take it out).
 
 **Installing.** On start, before the Claude hooks step, the entrypoint's `install_lifeos` looks
 at `~/.claude/LIFEOS/VERSION`:

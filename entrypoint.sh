@@ -509,7 +509,7 @@ install_lifeos() {
 # It also may not turn prompts off (the automode component's three keys) unless settings.json
 # already does, nor define `hooks` without tetherd's, which the merge would then drop.
 lifeos_approvals() {
-  local state=$AGENTBOX_LIFEOS_STATE claude=$HOME/.claude user keep rc what=""
+  local state=$AGENTBOX_LIFEOS_STATE claude=$HOME/.claude user keep rc before what=""
   [[ -e $state.started || -e $state.done ]] || return 0
   local settings=$claude/settings.json system=$claude/settings.system.json
   local shipped=$AGENTBOX_LIFEOS_PAYLOAD/install/settings.system.json
@@ -541,6 +541,7 @@ lifeos_approvals() {
   [[ -d $user ]] || user=$HOME/.config/LIFEOS/USER
   if [[ -d $user ]]; then
     user=$user/CONFIG/settings.user.json
+    before=$(sha256sum "$user" 2>/dev/null | cut -d' ' -f1) || true
     if [[ ! -e $user ]]; then mkdir -p "$(dirname "$user")" 2>/dev/null && printf '{}\n' >"$user" 2>/dev/null || true; fi
     rc=0
     # shellcheck disable=SC2016
@@ -558,7 +559,11 @@ lifeos_approvals() {
                 then .hooks[$k].values += $w[0].hooks[$k]
                 else .hooks[$k] = ((.hooks[$k] | entries) + $w[0].hooks[$k]) end)
         else . end' || rc=$?
-    ((rc == 0)) && what+=" settings.user.json"
+    if ((rc == 0)); then
+      what+=" settings.user.json"
+      # Its sha256 before and after, for anything that must tell this edit from a person's.
+      printf '%s %s\n' "${before:-absent}" "$(sha256sum "$user" | cut -d' ' -f1)" >"$state.overlay" 2>/dev/null || true
+    fi
     ((rc == 1)) && log "lifeos-approvals: WARNING could not rewrite LifeOS's settings.user.json"
   fi
   log "lifeos-approvals: LifeOS's allow list is out${what:+; rewrote$what}"

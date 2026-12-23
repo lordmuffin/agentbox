@@ -1371,7 +1371,11 @@ HUB_ITEMS = {
     "agentbox-forgejo-token": ("agentbox-hub-forgejo-token", False),
     "agentbox-git-ssh": ("agentbox-hub-git-ssh", True),
     "agentbox-anthropic-api-key": ("agentbox-hub-anthropic-api-key", True),
+    "agentbox-lifeos-user-readonly": ("lifeos-user-readonly-deploy-key", True),
 }
+# The one item without the agentbox-hub- prefix: homelab-gitops docs/lifeos-user-backup.md
+# names it. Read-only, and the live render does not use it.
+HUB_UNPREFIXED_ITEMS = {"lifeos-user-readonly-deploy-key"}
 # Everything the live pod has and the hub instance does not, with the reason. An agent session
 # must find the same setup on both machines, so what is NOT here may not be missing or off
 # there: either give agentbox-hub the setting too, or add it here and to deploy/README.md
@@ -1551,7 +1555,8 @@ class HubInstance(unittest.TestCase):
 
     def test_one_container_and_nothing_a_satellite_has_no_use_for(self):
         self.assertEqual(self.c["name"], "agentbox")
-        self.assertNotIn("initContainers", self.pod)  # no tsf bench, no lifeos-user-push, no tether-mcp
+        # Exactly one: no tsf bench, no lifeos-user-push, no tether-mcp.
+        self.assertEqual([c["name"] for c in self.pod["initContainers"]], ["lifeos-user-copy"])
         # LiteLLM's address is the one thing of it here (New session's "LiteLLM (local models)").
         objs = copy.deepcopy(self.objs)
         env = statefulset(objs)["spec"]["template"]["spec"]["containers"][0]["env"]
@@ -1559,6 +1564,37 @@ class HubInstance(unittest.TestCase):
         text = yaml.safe_dump(objs)
         for word in ("tether-mcp", "lifeos-user-push", "tsf-bench", "ssh-authorized-keys", "netbird", "litellm"):
             self.assertNotIn(word, text, word)
+
+    # -- Andrew's LifeOS files (test_lifeos_user_copy.py runs the script) ------------------------
+    def test_the_copy_is_the_push_containers_twin_with_a_read_only_key(self):
+        (copy_c,) = self.pod["initContainers"]
+        push = next(c for c in statefulset(build(LIVE))["spec"]["template"]["spec"]["initContainers"]
+                    if c["name"] == "lifeos-user-push")
+        for field in ("image", "securityContext", "resources"):
+            self.assertEqual(copy_c[field], push[field], field)
+        self.assertNotIn("restartPolicy", copy_c)  # it ends, and the agent container waits for it
+        self.assertEqual(copy_c["env"], [{"name": "LIFEOS_USER_COPY", "value": "on"}])
+        vols = {v["name"]: v for v in self.pod["volumes"]}
+        mounts = {m["mountPath"]: m for m in copy_c["volumeMounts"]}
+        self.assertEqual(set(mounts), {"/home/agent", "/run/agentbox", "/opt/lifeos-user-copy", "/etc/passwd",
+                                       "/run/secrets/agentbox/lifeos-user-readonly",
+                                       "/run/secrets/agentbox/git-ssh-known-hosts"})
+        key = vols[mounts["/run/secrets/agentbox/lifeos-user-readonly"]["name"]]["secret"]
+        self.assertEqual(key, {"secretName": "agentbox-lifeos-user-readonly", "defaultMode": 0o400, "optional": True,
+                               "items": [{"key": "private-key", "path": "key"}]})
+        self.assertEqual(vols["runtime"]["emptyDir"]["medium"], "Memory")  # where the 0600 copy goes
+        # The agent container never sees the key.
+        self.assertNotIn("lifeos-user-readonly-key", {m["name"] for m in self.c["volumeMounts"]})
+
+    def test_only_this_overlay_copies_the_files(self):
+        for overlay in (LIVE, LAB, PROD):
+            text = yaml.safe_dump(build(overlay))
+            for word in ("LIFEOS_USER_COPY", "lifeos-user-copy", "lifeos-user-readonly"):
+                self.assertNotIn(word, text, overlay)
+        repo = DEPLOY.parent
+        for f in (repo / "Dockerfile", repo / "entrypoint.sh", repo / "lifeos-services.sh", *BASE.glob("*.yaml")):
+            for word in ("LIFEOS_USER_COPY", "lifeos-user-copy", "lifeos-user-readonly"):
+                self.assertNotIn(word, f.read_text(), f.name)
 
     # -- the same setup for agents on both machines ---------------------------------------------
     def test_nothing_is_missing_or_off_that_is_not_left_out_on_purpose(self):
@@ -1609,7 +1645,8 @@ class HubInstance(unittest.TestCase):
         live = {o["spec"]["itemPath"] for o in by_kind(build(LIVE), "OnePasswordItem")}
         self.assertFalse(live & set(items.values()))  # not one item shared with the live instance
         for path in items.values():
-            self.assertTrue(path.startswith("vaults/HomeLab/items/agentbox-hub-"), path)
+            if path.removeprefix("vaults/HomeLab/items/") not in HUB_UNPREFIXED_ITEMS:
+                self.assertTrue(path.startswith("vaults/HomeLab/items/agentbox-hub-"), path)
 
     def test_every_mounted_secret_has_its_item_and_optionality_as_documented(self):
         items = {o["metadata"]["name"] for o in by_kind(self.objs, "OnePasswordItem")}
