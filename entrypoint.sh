@@ -54,7 +54,8 @@
 #      cadence. Every line is "agentbox: lifeos ...". Not installed, or failing, never
 #      stops the harness.
 #   2d. Build cache clean-up (README §Build cache), in the background: when
-#      /var/cache/agentbox is over AGENTBOX_CACHE_MAX_GB, its oldest Go build entries go.
+#      /var/cache/agentbox is over AGENTBOX_CACHE_MAX_GB, its oldest Go build entries go, and
+#      only when that is not enough all of npm, then all Go modules.
 #      One line, "agentbox: cache: ...", only when there was something to do or to refuse.
 #   3. No herdr Mobile Relay (docs/agentbox.md §Decisions, relay-in-pod: no).
 #   4. For each plan resume.py selects, newest first: get a pane in its worktree's
@@ -1250,8 +1251,11 @@ resume_plans() {
 # On a claim (agentbox-hub, agentbox-pc) the caches outlive the pod and nothing enforces a
 # size. Go drops build entries unused for five days by itself, which a busy week outgrows. So at
 # each start, over AGENTBOX_CACHE_MAX_GB, the build entries (go-build/<two hex digits>/*) go,
-# longest unused first (Go touches an entry it uses), until the folder fits. Modules and npm
-# count but stay: Go does not re-check an unpacked module, so part of one must never go.
+# longest unused first (Go touches an entry it uses), until the folder fits. Still over with
+# those gone, npm is emptied, and only if that is not enough go-mod, the slowest to fetch again.
+# Go does not re-check an unpacked module, so part of one must never be left where Go looks:
+# each goes as a whole, renamed to removing-* beside it and deleted there. A clean-up
+# cut off half-way leaves that folder; the next start deletes it first, whatever the size.
 # In the background, as one process, so shutdown() can end it. The folder is an argument and
 # not a setting: main names the only one there is.
 start_cache_trim() {  # <folder>: an absolute path with no link anywhere in it
@@ -1261,7 +1265,7 @@ start_cache_trim() {  # <folder>: an absolute path with no link anywhere in it
   fi
   [[ -d $dir ]] || return 0
   nice -n 19 python3 - "$dir" "$AGENTBOX_CACHE_MAX_GB" 2>/dev/null <<'PY' &
-import math, os, re, shutil, sys
+import math, os, re, shutil, sys, time
 
 root, limit = sys.argv[1:]
 
@@ -1291,6 +1295,38 @@ def measure(entry):  # -> bytes on disk, in 4 KiB blocks, and the newest change
     return size, used
 
 
+def delete(path):  # -> whether the whole tree is gone; Go's module directories are read-only
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    for child in ls(path):
+        try:
+            if child.is_dir(follow_symlinks=False):
+                delete(child.path)
+            else:
+                os.unlink(child.path)
+        except OSError:
+            pass
+    try:
+        os.rmdir(path)
+    except OSError:  # it is in a removing-* folder: the next start tries again
+        pass
+    return not os.path.lexists(path)
+
+
+def empty(name):  # -> whether it is gone from where Go or npm looks
+    path, aside = os.path.join(root, name), os.path.join(root, f"removing-{name}-{time.time_ns()}")
+    if os.path.islink(path) or not os.path.isdir(path):
+        return False
+    try:
+        os.rename(path, aside)
+    except OSError:
+        return False
+    delete(aside)
+    return True
+
+
 def main():
     try:
         most = float(limit) * 2**30
@@ -1298,6 +1334,11 @@ def main():
         most = 0
     if not (math.isfinite(most) and most > 0):
         return say("AGENTBOX_CACHE_MAX_GB is not a size in GiB; nothing cleaned up")
+    done = []
+    for top in ls(root):
+        if top.name.startswith("removing-") and top.is_dir(follow_symlinks=False):
+            gone = delete(top.path)
+            done = ["finished a clean-up that was cut off" if gone else f"could not delete all of {top.name}"]
     total, builds = 0, []
     for top in ls(root):
         if top.name != "go-build" or not top.is_dir(follow_symlinks=False):
@@ -1312,7 +1353,7 @@ def main():
                 total += size
                 builds.append((used, size, entry))
     if total <= most:
-        return
+        return say(done[0]) if done else None
     before, removed = total, 0
     for used, size, entry in sorted(builds, key=lambda b: b[:2]):
         if total <= most:
@@ -1327,9 +1368,21 @@ def main():
         except OSError:
             continue
         total, removed = total - size, removed + 1
-    text = f"{before / 2**30:.1f} GiB, over the {limit} GiB limit; removed {removed} oldest build entries, {total / 2**30:.1f} GiB left"
+    if removed:
+        done.append(f"removed {removed} oldest build entries")
+    emptied = []
+    for name in ("npm", "go-mod"):
+        if total > most:  # by the count above; a build may be running, so measure again
+            total = sum(measure(top)[0] for top in ls(root))
+        if total > most and empty(name):
+            emptied.append(name)
+            total = sum(measure(top)[0] for top in ls(root))
+    if emptied:
+        done.append("emptied " + " and ".join(emptied))
+    text = ", ".join([f"{before / 2**30:.1f} GiB, over the {limit} GiB limit; " + (", ".join(done) or "nothing could go"),
+                      f"{total / 2**30:.1f} GiB left"])
     if total > most:
-        text += "; still over: the rest is modules and npm (README §Build cache says how to empty it)"
+        text += "; still over (README §Build cache says how to empty the folder)"
     say(text)
 
 

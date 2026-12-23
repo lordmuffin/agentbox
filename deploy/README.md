@@ -188,7 +188,8 @@ that restarts then waits (Pending) until he stops. The node's permanent taint is
 and does not keep it away.
 
 **The first start** installs LifeOS: a few minutes and about 1.1 GB of the home. Then sign Claude in
-once in the pod.
+once in the pod. Make the item `agentbox-pc-git-ssh` before it: the pod starts without it, but then
+no session can push over ssh, and pushing often is what keeps work here safe (next paragraph).
 
 **The home is replaceable by design.** It is on the PC's own disk (`local-path`). **Sessions here
 commit and push often.** Lost with the PC: work that was not pushed (uncommitted files, local
@@ -207,7 +208,7 @@ agentbox-hub or the live instance. Secret names and fields are as for agentbox-h
 | `agentbox-pc-tether-hub-secret` (`secret`) | no, without it: not a satellite | **new**, `openssl rand -hex 32`; the hub reads the same item |
 | `agentbox-pc-registry-pull` (`.dockerconfigjson`) | yes | a `read:package` token |
 | `agentbox-pc-forgejo-token` (`token`) | yes | a new token |
-| `agentbox-pc-git-ssh` (`private-key`) | no, without it: no git over ssh, so no push that way | **new** key, public half added in Forgejo |
+| `agentbox-pc-git-ssh` (`private-key`) | not for the pod, but make it before the first start: without it, no git over ssh, so no push that way | **new** key (an SSH Key item, field `private key`), public half added in Forgejo with write access |
 | `agentbox-pc-anthropic-api-key` (`credential`) | no | new, or none: a login made once in the pod |
 
 ## Release flow

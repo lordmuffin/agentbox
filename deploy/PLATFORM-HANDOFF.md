@@ -475,7 +475,11 @@ None is made here and none is shared with another instance. Fields and values: `
 - For the pod, required: `agentbox-pc-tether-hmac`, `agentbox-pc-registry-pull`,
   `agentbox-pc-forgejo-token`. `agentbox-pc-tether-hub-secret` is optional for the pod, but the hub
   does not start without it.
-- For the pod, optional: `agentbox-pc-git-ssh`, `agentbox-pc-anthropic-api-key`.
+- Optional for the pod, but to be made before its first start: `agentbox-pc-git-ssh`. A missing item
+  never blocks the pod (the volume is optional), but sessions then cannot push over ssh, and what
+  was not pushed is lost with the PC. The command and where its public half goes: homelab-gitops
+  `docs/agentbox.md` §Third instance.
+- For the pod, optional: `agentbox-pc-anthropic-api-key`.
 - For Flux: `flux-tenant-agentbox-pc-deploy-key` (a read-only deploy key on `lordmuffin/agentbox`)
   and `flux-tenant-agentbox-pc-commit-status`.
 - None for Andrew's personal LifeOS files: this instance does not have them, so
