@@ -52,6 +52,11 @@ ClusterRole or binding** (no kubectl-readonly component), **no StorageClass or P
 domain). Sized 250m/3Gi requested, 4 CPU/10Gi limit, because agent-a has 13.8Gi allocatable and
 8.5Gi requested already. Home: 40Gi `local-path`.
 
+**Saved builds survive a restart.** The Go and npm caches (`/var/cache/agentbox`) are on a claim of
+their own, `agentbox-cache` (20Gi `local-path`, `k8s/agentbox-hub/cache-pvc.yaml`), not on the
+base's emptyDir. It is out of the backups (the volume is still named `cache`), Flux never prunes it,
+and emptying it is always safe: README §Build cache says how, and how its size is kept down.
+
 **What a satellite keeps and drops** (`k8s/agentbox-hub/`):
 
 | Kept | Why |
@@ -64,6 +69,7 @@ domain). Sized 250m/3Gi requested, 4 CPU/10Gi limit, because agent-a has 13.8Gi 
 | Gemini CLI and Antigravity | in the image; the egress list has the hosts they need |
 | git ssh key, known hosts, Forgejo token, registry pull | clone, push, `fj`, image pull |
 | optional Anthropic API key | otherwise a login made in the pod |
+| the Go and npm caches, on a claim instead of an emptyDir | the first Go build after a restart took over 10 minutes |
 | the PDB, the PriorityClass | a drain does not evict a turn mid-flight, as on the live instance |
 
 | Dropped | Why |

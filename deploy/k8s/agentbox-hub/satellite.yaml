@@ -196,6 +196,12 @@ spec:
             - mountPath: /etc/agentbox/ssh
               $patch: delete
       volumes:
+        # Saved builds: the claim in cache-pvc.yaml, not the base's emptyDir. The name stays
+        # `cache`, which the base's Velero annotation leaves out of the backups.
+        - name: cache
+          emptyDir: null
+          persistentVolumeClaim:
+            claimName: agentbox-cache
         - name: lifeos-user-readonly-key
           secret:
             secretName: agentbox-lifeos-user-readonly

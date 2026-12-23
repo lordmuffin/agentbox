@@ -1430,6 +1430,25 @@ def hub_differences(live, hub):
             "mounts": paths[0] - paths[1], "init": inits[0] - inits[1]}
 
 
+def assert_saved_builds(case, objs, namespace, size):
+    """The pod's `cache` volume is the claim agentbox-cache, still out of backups."""
+    (pvc,) = by_kind(objs, "PersistentVolumeClaim")
+    case.assertEqual((pvc["metadata"]["name"], pvc["metadata"]["namespace"]), ("agentbox-cache", namespace))
+    case.assertEqual(pvc["spec"], {"accessModes": ["ReadWriteOnce"], "storageClassName": "local-path",
+                                   "resources": {"requests": {"storage": size}}})
+    # Not even a rollback to a release without the claim deletes it.
+    case.assertEqual(pvc["metadata"]["annotations"], {"kustomize.toolkit.fluxcd.io/prune": "disabled"})
+    sts = statefulset(objs)
+    (vol,) = [v for v in sts["spec"]["template"]["spec"]["volumes"] if v["name"] == "cache"]
+    case.assertEqual(vol, {"name": "cache", "persistentVolumeClaim": {"claimName": "agentbox-cache"}})
+    # A second volumeClaimTemplate can't be added to a running StatefulSet.
+    case.assertEqual([v["metadata"]["name"] for v in sts["spec"]["volumeClaimTemplates"]], ["home"])
+    excludes = sts["spec"]["template"]["metadata"]["annotations"]["backup.velero.io/backup-volumes-excludes"]
+    case.assertIn("cache", excludes.split(","))
+    (c,) = sts["spec"]["template"]["spec"]["containers"]
+    case.assertEqual([m["mountPath"] for m in c["volumeMounts"] if m["name"] == "cache"], ["/var/cache/agentbox"])
+
+
 # tether/entrypoint.sh: a DNS label, or the <label>.<tenant id> a multi-tenant hub's
 # Computers sheet shows (tether internal/events.OriginPattern).
 SATELLITE_NAME = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]{1,12})?$")
@@ -1637,6 +1656,18 @@ class HubInstance(unittest.TestCase):
         self.assertEqual(req, {"cpu": "250m", "memory": "3Gi"})
         self.assertLessEqual(8462 + 3 * 1024, 13824)
         self.assertEqual(self.c["resources"]["limits"], {"cpu": "4", "memory": "10Gi"})
+
+    # -- saved builds -----------------------------------------------------------------------------
+    def test_the_build_cache_is_a_claim_that_outlives_the_pod(self):
+        assert_saved_builds(self, self.objs, HUB_NAMESPACE, "20Gi")
+        self.assertNotIn("AGENTBOX_CACHE_MAX_GB", self.env)  # the entrypoint's default, 20
+
+    def test_live_lab_and_prod_keep_the_emptydir(self):
+        for overlay in (LIVE, LAB, PROD):
+            objs = build(overlay)
+            self.assertFalse(by_kind(objs, "PersistentVolumeClaim"), overlay)
+            (vol,) = [v for v in statefulset(objs)["spec"]["template"]["spec"]["volumes"] if v["name"] == "cache"]
+            self.assertEqual(vol, {"name": "cache", "emptyDir": {"sizeLimit": "20Gi"}}, overlay)
 
     # -- secrets ----------------------------------------------------------------------------------
     def test_every_item_is_its_own_agentbox_hub_item(self):

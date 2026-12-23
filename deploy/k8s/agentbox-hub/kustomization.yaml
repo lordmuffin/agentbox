@@ -23,6 +23,7 @@ kind: Kustomization
 #   satellite.yaml hub-only settings out, satellite settings in
 #   the first patches below: objects a satellite has no use for, deleted
 #   egress.yaml    a shorter egress allowlist
+#   cache-pvc.yaml the Go and npm caches on a claim, so saved builds survive a restart
 #   the patches below: every 1Password item is its OWN item, prefixed agentbox-hub-
 #                  (one exception, onepassworditem-lifeos-user-readonly.yaml)
 #   lifeos-user-copy-configmap.yaml  ANDREW'S PERSONAL LifeOS files, copied in at each start.
@@ -35,6 +36,7 @@ resources:
   - onepassworditem-tether-hub-secret.yaml
   - onepassworditem-lifeos-user-readonly.yaml
   - lifeos-user-copy-configmap.yaml
+  - cache-pvc.yaml
 components:
   - ../components/image-live
 patches:

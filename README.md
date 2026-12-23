@@ -61,7 +61,8 @@ The pod has no display and no user namespaces, so Chromium always runs headless 
 
 tether's `make test` (`go vet`, `go test`) needs its Go modules. The pod fetches them from
 proxy.golang.org through an egress rule written as Google IP ranges, which drift
-(`deploy/k8s/base/networkpolicy.yaml`), and `GOMODCACHE` is an emptyDir, so a restart empties it.
+(`deploy/k8s/base/networkpolicy.yaml`), and `GOMODCACHE` is an emptyDir, so a restart empties it (on a satellite it is a claim, see
+[Build cache](#build-cache)).
 When the range drifts, `make test` fails with "can't download Go modules".
 
 The `gomod` stage runs `go mod download` at `TETHER_REF` and the image ships the result at
@@ -70,6 +71,29 @@ Go reads the baked modules first and only goes to the network for one the seed l
 dependency added after `TETHER_REF`). Bump `TETHER_REF` and `VERSION` together, as for tetherd, to
 refresh it. Verified by running `go vet` on tether with an empty module cache and only the
 file proxy (no network fallback).
+
+## Build cache
+
+`GOCACHE`, `GOMODCACHE` and `npm_config_cache` point into `/var/cache/agentbox`. On the live, lab
+and prod instances that is an emptyDir, gone with the pod. On agentbox-hub it is the claim
+`agentbox-cache`, so saved builds survive a restart and an image release.
+
+The claim's storage (`local-path`) enforces no size, so at each start, in the background, the
+entrypoint's `start_cache_trim` measures the folder. Over `AGENTBOX_CACHE_MAX_GB` (GiB, default 20)
+it removes Go build entries, longest unused first, until the folder fits, and logs one line
+(`agentbox: cache: ...`). Under it, it does nothing and says nothing. It runs at a start only, so
+between restarts the folder can grow past the limit; Go itself drops build entries unused for five
+days. Go modules and npm's downloads count but are never removed: when they alone are over the
+limit, the line says "still over" and emptying the folder is up to you.
+
+**Emptying it is always safe.** Go and npm check their own entries and fetch or build again what is
+missing or was cut off half-written, so nothing in there is worth keeping but time. If a build
+fails oddly after a crash, or the folder is too big, run in the pod:
+
+    chmod -R u+w /var/cache/agentbox/* && rm -rf /var/cache/agentbox/*
+
+(Go makes its modules read-only, hence the `chmod`.) The next build is a slow one. A build running
+at that moment can fail; run it again.
 
 ## homelab-gitops tests
 
@@ -494,6 +518,8 @@ and `pg_ctl`, `tests/test_wrapper.py` the `forgejo-mcp-agentbox` wrapper and
 [Claude hooks](#claude-hooks); needs `jq`),
 `tests/test_lifeos_install.py` the LifeOS install and approvals steps against a fake installer,
 and, where there is a `bun`, LifeOS's own settings merge on the result (see [LifeOS](#lifeos)),
+`tests/test_cache_trim.py` its build cache clean-up on a temporary folder (see
+[Build cache](#build-cache)),
 `tests/test_op_token.py` its 1Password token step against a fake tetherd (see
 [1Password CLI](#1password-cli)), and
 `tests/test_image.py` holds the Dockerfile, entrypoint and workflows to their rules, and
