@@ -207,6 +207,14 @@
 #                             tetherd acts on no event. TETHER_TSF_FORGE_TOKEN_FILE (pull requests,
 #                             --tsf-allow-pr) gets a 0600 copy too; a missing token unsets it and
 #                             TETHER_TSF_ALLOW_PR (logged). The other TETHER_TSF_* pass through.
+#   TETHER_AUTO_MERGE_FORGE_URL, TETHER_AUTO_MERGE_FORGE_TOKEN_FILE  the Forgejo and the token that
+#                             the merge_pull_request tool merges with (tether docs/auto-merge.md;
+#                             unset: no such tool). The token gets a 0600 copy. Without a usable
+#                             token, or with only one of the two, both are unset (logged). With
+#                             them, that tool and list_auto_merges are added to
+#                             ~/.claude/settings.json permissions.allow. No merge happens without
+#                             a tap until the box has a policy (deploy/README.md §Merging its own
+#                             pull requests).
 #   TETHER_ARENA, TETHER_ARENA_REPO  the multi-agent arena (tether docs/arena.md; unset: off).
 #                             The repo defaults to git/arena-scratch under $HOME and is created
 #                             with one empty commit if missing. The other TETHER_ARENA_* pass through.
@@ -908,6 +916,47 @@ tsf_secrets() {
   fi
 }
 
+# Self-merging (tether docs/auto-merge.md): the forge that `merge_pull_request` merges on. tetherd
+# exits when only one of the two settings is there, and when the token file is missing, empty or
+# group-readable, as the mount is (0440, fsGroup). So the token gets a 0600 private copy, and
+# without a usable one both settings go and tetherd starts without the tool. This turns no merge
+# on: that is the policy (~/.tether/auto-merge.json), and without one every merge asks on the
+# phone. The mounted file, which fj reads too, is left alone. The token is never logged.
+auto_merge_token() {
+  local url file=${TETHER_AUTO_MERGE_FORGE_TOKEN_FILE:-} copy
+  url=$(trim "${TETHER_AUTO_MERGE_FORGE_URL:-}")
+  [[ -n $url$file ]] || return 0
+  if [[ -n $url && -f $file && -r $file && -n $(tr -d '[:space:]' <"$file") ]] \
+      && copy=$(private_copy "$file" auto-merge.token); then
+    export TETHER_AUTO_MERGE_FORGE_URL=$url TETHER_AUTO_MERGE_FORGE_TOKEN_FILE=$copy
+    log "tetherd self-merging: merge_pull_request is offered for $url; a merge asks on the phone unless this box's policy covers it"
+  else
+    log "tetherd self-merging off: needs TETHER_AUTO_MERGE_FORGE_URL and a token at ${file:-(TETHER_AUTO_MERGE_FORGE_TOKEN_FILE unset)}"
+    unset TETHER_AUTO_MERGE_FORGE_URL TETHER_AUTO_MERGE_FORGE_TOKEN_FILE
+  fi
+}
+
+# Claude asks before an MCP tool that permissions.allow does not name, and that question goes to
+# the phone too: a second tap for a merge that asks, and one for a merge the policy lets through.
+# So where merge_pull_request is offered, it and the read-only list_auto_merges are allowed by
+# their exact names (never a wildcard: other tether tools must keep asking). tetherd itself sends
+# every merge the policy does not cover to the phone. Every other entry and key stays. Never fatal.
+allow_merge_tools() {
+  [[ -n ${TETHER_AUTO_MERGE_FORGE_URL:-} ]] || return 0
+  local settings=$HOME/.claude/settings.json rc=0
+  if [[ ! -e $settings ]]; then
+    mkdir -p "$HOME/.claude" 2>/dev/null && printf '{}\n' 2>/dev/null >"$settings" || true
+  fi
+  if ! jq -e 'type == "object" and ((.permissions // {}) | type == "object")
+              and ((.permissions.allow // []) | type == "array")' "$settings" >/dev/null 2>&1; then
+    log "tetherd self-merging: WARNING $settings is not usable JSON; left alone, so Claude asks before the merge tool"; return 0
+  fi
+  # shellcheck disable=SC2016  # the $ are jq's
+  json_edit "$settings" --argjson want '["mcp__tether__merge_pull_request", "mcp__tether__list_auto_merges"]' '
+    .permissions.allow = ((.permissions.allow // []) as $have | $have + ($want - $have))' || rc=$?
+  ((rc != 1)) || log "tetherd self-merging: WARNING could not rewrite $settings, so Claude asks before the merge tool"
+}
+
 # The arena (TETHER_ARENA, tether docs/arena.md). tetherd needs TETHER_ARENA_REPO, a
 # throwaway main checkout the factions' worktrees are cut from, relative to its files
 # root ($HOME). It defaults to git/arena-scratch on the home volume and is created on
@@ -963,6 +1012,8 @@ start_tetherd() {
   federation_secrets
   multi_tenancy
   tsf_secrets
+  auto_merge_token
+  allow_merge_tools || true
   arena_setup
   tether_mcp_setup
   # Web Push's VAPID key. The mounted secret is 0400/0440, so it gets a private copy.

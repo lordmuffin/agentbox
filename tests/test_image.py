@@ -435,6 +435,141 @@ class TsfShell(unittest.TestCase):
                 self.assertEqual(list(self.run_dir.iterdir()), [])
 
 
+class AutoMergeShell(unittest.TestCase):
+    """Sources entrypoint.sh and runs auto_merge_token (tether docs/auto-merge.md): a 0600 copy of the
+    token, or neither setting. tetherd refuses to start on half of them or on the 0440 mount."""
+
+    TOKEN = "0123456789abcdefMERGETOKEN0123456789abcd"
+    URL = "https://git.example"
+    URL_NAME, FILE_NAME = "TETHER_AUTO_MERGE_FORGE_URL", "TETHER_AUTO_MERGE_FORGE_TOKEN_FILE"
+
+    def setUp(self):
+        if 'if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi' not in ENTRYPOINT.read_text():
+            self.fail("entrypoint.sh runs main when sourced; not sourcing it")
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.run_dir = self.tmp / "run"
+        self.run_dir.mkdir(mode=0o700)
+        (self.tmp / "mnt").mkdir()
+        self.token = self.tmp / "mnt" / "token"
+        self.copy = self.run_dir / "auto-merge.token"
+        self.settings = self.tmp / ".claude" / "settings.json"
+
+    def mount(self, text):
+        self.token.unlink(missing_ok=True)
+        self.token.write_text(text)
+        self.token.chmod(0o440)
+
+    def shell(self, script, **env):
+        base = {"PATH": os.environ["PATH"], "HOME": str(self.tmp), "AGENTBOX_RUNTIME_DIR": str(self.run_dir)}
+        p = subprocess.run(["bash", "-c", 'source "$1" && ' + script, "bash", str(ENTRYPOINT)],
+                           env={**base, **env}, capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stderr, "")
+        self.assertNotIn("MERGETOKEN", p.stdout)
+        logs = [l for l in p.stdout.splitlines() if l.startswith("agentbox: ")]
+        out = dict(l.split("=", 1) for l in p.stdout.splitlines() if l.startswith("TETHER_AUTO_MERGE"))
+        return logs, out
+
+    def run_token(self, **env):
+        return self.shell('auto_merge_token && { env | grep "^TETHER_AUTO_MERGE" || true; }', **env)
+
+    def assertOff(self, logs, out):
+        self.assertEqual(out, {})
+        self.assertEqual(len(logs), 1, logs)
+        self.assertIn("tetherd self-merging off: ", logs[0])
+        self.assertFalse(self.copy.exists())
+
+    def test_the_token_becomes_a_0600_copy_and_the_mount_is_left_alone(self):
+        self.mount(self.TOKEN + "\n")
+        logs, out = self.run_token(**{self.URL_NAME: self.URL, self.FILE_NAME: str(self.token)})
+        self.assertEqual(out, {self.URL_NAME: self.URL, self.FILE_NAME: str(self.copy)})
+        self.assertEqual(stat.S_IMODE(self.copy.stat().st_mode), 0o600)
+        self.assertEqual(self.copy.read_text(), self.TOKEN + "\n")
+        self.assertEqual(stat.S_IMODE(self.token.stat().st_mode), 0o440)
+        self.assertEqual(self.token.read_text(), self.TOKEN + "\n")
+        self.assertEqual(len(logs), 1)
+        self.assertIn(f"tetherd self-merging: merge_pull_request is offered for {self.URL}", logs[0])
+
+    def test_a_missing_empty_or_blank_token_unsets_both(self):
+        for content in (None, "", " \n\t\n"):
+            with self.subTest(content=content):
+                if content is not None:
+                    self.mount(content)
+                logs, out = self.run_token(**{self.URL_NAME: self.URL, self.FILE_NAME: str(self.token)})
+                self.assertOff(logs, out)
+                self.assertIn(str(self.token), logs[0])
+
+    def test_only_one_of_the_two_settings_unsets_both(self):
+        self.mount(self.TOKEN)
+        for env in ({self.URL_NAME: self.URL}, {self.FILE_NAME: str(self.token)},
+                    {self.URL_NAME: self.URL, self.FILE_NAME: ""}, {self.URL_NAME: "", self.FILE_NAME: str(self.token)}):
+            with self.subTest(env=env):
+                self.assertOff(*self.run_token(**env))
+
+    def test_neither_setting_does_nothing_and_logs_nothing(self):
+        self.mount(self.TOKEN)
+        self.assertEqual(self.run_token(), ([], {}))
+        self.assertEqual(list(self.run_dir.iterdir()), [])
+        self.assertEqual(self.shell("allow_merge_tools"), ([], {}))
+        self.assertFalse(self.settings.exists())
+
+    def test_start_tetherd_runs_it_before_tetherd(self):
+        start = ENTRYPOINT.read_text().split("start_tetherd() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(start.index("\n  auto_merge_token\n"), start.index("\n  allow_merge_tools || true\n"))
+        self.assertLess(start.index("\n  allow_merge_tools || true\n"), start.index("tetherd serve"))
+
+    def test_tetherd_starts_either_way(self):
+        # The whole of start_tetherd, with a tetherd that says what it was given.
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "tetherd"
+        fake.write_text('#!/bin/sh\necho "serve=$1 url=$TETHER_AUTO_MERGE_FORGE_URL file=$TETHER_AUTO_MERGE_FORGE_TOKEN_FILE"\n')
+        fake.chmod(0o755)
+        hmac = self.tmp / "mnt" / "hmac"
+        hmac.write_text("h" * 64)
+        env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "AGENTBOX_HMAC_KEY_FILE": str(hmac), "AGENTBOX_TETHER_MCP": "0",
+               self.URL_NAME: self.URL, self.FILE_NAME: str(self.token)}
+        script = '{ start_tetherd; wait "$tetherd_pid"; }'
+        for content, want in ((None, "serve=serve url= file="), (self.TOKEN, f"serve=serve url={self.URL} file={self.copy}")):
+            with self.subTest(content=content is not None):
+                if content:
+                    self.mount(content)
+                self.shell(script + f' | tee "{self.tmp}/out"', **env)
+                self.assertIn(want, (self.tmp / "out").read_text().splitlines())
+
+    # -- Claude's own question ---------------------------------------------------------------
+    TOOLS = ["mcp__tether__merge_pull_request", "mcp__tether__list_auto_merges"]
+
+    def allow(self, settings):
+        self.settings.parent.mkdir(exist_ok=True)
+        if settings is not None:
+            self.settings.write_text(settings if isinstance(settings, str) else json.dumps(settings))
+        return self.shell("allow_merge_tools", **{self.URL_NAME: self.URL})[0]
+
+    def test_the_two_tools_are_allowed_and_everything_else_is_kept(self):
+        before = {"model": "opus", "hooks": {"Stop": []},
+                  "permissions": {"allow": ["mcp__forgejo__get_issue", "mcp__tether__get_status"], "deny": ["Bash(x)"], "ask": ["Read(y)"]}}
+        self.allow(before)
+        got = json.loads(self.settings.read_text())
+        self.assertEqual(got["permissions"].pop("allow"), before["permissions"].pop("allow") + self.TOOLS)
+        self.assertEqual(got, before)
+        text = self.settings.read_text()
+        self.allow(None)
+        self.assertEqual(self.settings.read_text(), text)  # a second start changes nothing
+
+    def test_no_settings_file_yet(self):
+        self.allow(None)
+        self.assertEqual(json.loads(self.settings.read_text()), {"permissions": {"allow": self.TOOLS}})
+
+    def test_settings_that_cannot_be_used_are_left_alone(self):
+        for text in ("{not json", "[]", '{"permissions": []}', '{"permissions": {"allow": "x"}}'):
+            with self.subTest(text=text):
+                logs = self.allow(text)
+                self.assertEqual(self.settings.read_text(), text)
+                self.assertIn("WARNING", logs[0])
+
+
 class ArenaShell(unittest.TestCase):
     """Sources entrypoint.sh and runs arena_setup (tether docs/arena.md) against a fake claude."""
 
