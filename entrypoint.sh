@@ -6,6 +6,13 @@
 #   0. Prune herdr's saved agent bindings, so the restore cannot OOM the container
 #      (prune_sessions.py; keeps $AGENTBOX_MAX_LIVE_AGENTS in-progress plans and
 #      $AGENTBOX_MAX_ADHOC_AGENTS recently active ad-hoc sessions).
+#   0a'. LifeOS (README §LifeOS): a home volume with no ~/.claude/LIFEOS/VERSION gets the
+#      release in /opt/lifeos installed, once (up to AGENTBOX_LIFEOS_INSTALL_TIMEOUT seconds);
+#      off with AGENTBOX_LIFEOS_INSTALL=off. An install that is there is never touched. A failed
+#      one is logged and tried again on the next start. Where this step installed it, every
+#      start also keeps LifeOS's permissions.allow list out of Claude's settings, so approvals
+#      stay as strict as without LifeOS. Every line is "agentbox: lifeos-install" or
+#      "agentbox: lifeos-approvals". Never stops the harness.
 #   0a. Claude hooks (README §Claude hooks), before herdr restores any agent: merges
 #      tetherd's hooks (claude-hooks.json) into ~/.claude/settings.json, so every session
 #      is recorded; off with AGENTBOX_CLAUDE_HOOKS=off. Every line is
@@ -144,6 +151,12 @@
 #   AGENTBOX_SSHD             off: don't run sshd at all (default on)
 #   AGENTBOX_LIFEOS           off: don't run LifeOS's services, installed or not (default on).
 #                             LIFEOS_PULSE, LIFEOS_JOBS, LIFEOS_TICK etc.: see lifeos-services.sh
+#   AGENTBOX_LIFEOS_INSTALL   off: don't install LifeOS on a volume that has none (default on).
+#                             Not the same as AGENTBOX_LIFEOS, which is only about its services.
+#   AGENTBOX_LIFEOS_INSTALL_TIMEOUT  seconds the installer gets (300)
+#   AGENTBOX_LIFEOS_PAYLOAD   the LifeOS release in the image (/opt/lifeos)
+#   AGENTBOX_LIFEOS_STATE     path prefix of the step's marker files, <prefix>.started, .done and
+#                             .allow-before ($HOME/.local/state/agentbox/lifeos-install)
 #   TETHER_TENANCY            single (default) or multi. multi needs the 32-byte seal key at
 #                             AGENTBOX_SEAL_KEY_FILE (/run/secrets/agentbox/tether-seal/key) and makes
 #                             this tetherd a hub (TETHER_COMPUTERS_DIR, default $HOME/.tether/computers).
@@ -231,6 +244,10 @@ AGENTBOX_SSHD_DIR=${AGENTBOX_SSHD_DIR:-$HOME/.config/agentbox/sshd}
 AGENTBOX_SSH_AUTHORIZED_KEYS=${AGENTBOX_SSH_AUTHORIZED_KEYS:-/etc/agentbox/ssh/authorized_keys}
 AGENTBOX_SSHD=${AGENTBOX_SSHD:-on}
 AGENTBOX_LIFEOS=${AGENTBOX_LIFEOS:-on}
+AGENTBOX_LIFEOS_INSTALL=${AGENTBOX_LIFEOS_INSTALL:-on}
+AGENTBOX_LIFEOS_INSTALL_TIMEOUT=${AGENTBOX_LIFEOS_INSTALL_TIMEOUT:-300}
+AGENTBOX_LIFEOS_PAYLOAD=${AGENTBOX_LIFEOS_PAYLOAD:-/opt/lifeos}
+AGENTBOX_LIFEOS_STATE=${AGENTBOX_LIFEOS_STATE:-$HOME/.local/state/agentbox/lifeos-install}
 export TETHER_PROXY_CLIENT_CA=${TETHER_PROXY_CLIENT_CA:-/run/secrets/agentbox/tetherd-server/ca.crt}
 # Home Assistant is gone (tether #48); tetherd only warns about these, so drop them.
 unset TETHER_HA_URL TETHER_HA_TOKEN_FILE TETHER_HA_NOTIFY_SERVICE TETHER_HA_CHANNEL
@@ -248,7 +265,7 @@ export AGENTBOX_HERDR_SESSION AGENTBOX_MAX_LIVE_AGENTS AGENTBOX_PRUNE_MANIFEST
 # background subshell (so SIGTERM is handled at once, not after a 90 s agent start).
 HERD_PANES=$AGENTBOX_RUNTIME_DIR/herd-panes
 
-herdr_pid="" tetherd_pid="" sshd_sup_pid="" lifeos_pid="" netbird_pid="" nb_key="" tail_pid="" resume_pid="" stopping=0
+herdr_pid="" tetherd_pid="" sshd_sup_pid="" lifeos_install_pid="" lifeos_pid="" netbird_pid="" nb_key="" tail_pid="" resume_pid="" stopping=0
 
 log() { printf 'agentbox: %s\n' "$*"; }
 
@@ -331,6 +348,220 @@ setup_claude_hooks() {
   else
     rm -f "$tmp"; log "claude-hooks: WARNING merge failed; settings.json untouched"
   fi
+}
+
+# --- 0a'. LifeOS install ---------------------------------------------------------------
+# README §LifeOS. The image carries LifeOS's release (/opt/lifeos, the Dockerfile's lifeos
+# stage); LifeOS itself lives in ~/.claude and ~/.config/LIFEOS on the home volume. A volume
+# with none gets it here, before setup_claude_hooks, so tetherd's hooks are merged last. An
+# install that is already there is never touched, whoever made it.
+#
+# Two marker files say what this step did: lifeos-install.started is written before the
+# installer runs and removed when it succeeded; lifeos-install.done is written only then. So
+# "started" means half-finished (retried on the next start), and VERSION with neither marker
+# means an install made by hand. Never fatal.
+#
+# LifeOS's core services (Services.ts, the rows with optIn false), all declined: there is no
+# systemd in the pod, so the installer would fail on them. lifeos-services.sh runs them.
+LIFEOS_CORE_SERVICES=pulse,pulse-menubar,deriver,conduit,conduit.insight,modelsync
+# DeployComponents' default set without worksweep and derivedsync (systemd units again) and
+# helm (a desktop terminal). `automode` must never be here: it turns permission prompts off.
+LIFEOS_COMPONENTS=statusline,tooltips,spinnerverbs,agents,commands,workflows
+
+json_edit() {  # <file> <jq args...>: rewrite a JSON file through jq; 0 changed, 1 failed, 2 already so
+  local file=$1 tmp
+  shift
+  tmp=$(mktemp "$file.XXXXXX" 2>/dev/null) || return 1
+  if ! jq "$@" "$file" >"$tmp" 2>/dev/null || [[ ! -s $tmp ]]; then rm -f "$tmp"; return 1; fi
+  if jq -e --slurpfile new "$tmp" '. == $new[0]' "$file" >/dev/null 2>&1; then rm -f "$tmp"; return 2; fi
+  chmod --reference="$file" "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$file" 2>/dev/null || { rm -f "$tmp"; return 1; }
+}
+
+# LifeOS's settings.system.json has a long permissions.allow list. InstallSettings adds only
+# the top-level keys settings.json lacks, so a `permissions` that is already there, holding
+# LifeOS's deny and ask rules and whatever was there before, keeps the allow list out.
+lifeos_seed_permissions() {
+  local settings=$HOME/.claude/settings.json shipped=$AGENTBOX_LIFEOS_PAYLOAD/install/settings.system.json rc=0
+  if [[ ! -e $settings ]]; then
+    mkdir -p "$HOME/.claude" && printf '{}\n' >"$settings" || return 1
+  fi
+  jq -e 'type == "object" and ((.permissions // {}) | type == "object")
+         and ((.permissions // {}) | [.allow, .deny, .ask] | all(. == null or type == "array"))' \
+    "$settings" >/dev/null 2>&1 || return 1
+  if [[ ! -e $AGENTBOX_LIFEOS_STATE.started ]]; then  # a retry keeps the first start's record
+    jq '.permissions.allow // []' "$settings" >"$AGENTBOX_LIFEOS_STATE.allow-before" || return 1
+  fi
+  # shellcheck disable=SC2016  # the $ are jq's
+  json_edit "$settings" --slurpfile s "$shipped" '
+    def add($more): (. // []) as $have | $have + (($more // []) - $have);
+    .permissions = ((.permissions // {})
+      | .deny |= add($s[0].permissions.deny) | .ask |= add($s[0].permissions.ask))' || rc=$?
+  ((rc != 1))
+}
+
+# The installer only adds missing files, so one a killed copy left short would stay short.
+# Before a retry, remove each file that is a cut-off copy of the release's, and the npm
+# packages beside each package.json LifeOS brought, which a killed `bun install` can leave
+# incomplete. bun's download cache in ~/.bun stays, so every try gets further than the last.
+lifeos_clear_cut_off_copies() {
+  python3 - "$AGENTBOX_LIFEOS_PAYLOAD/install" "$HOME" <<'PY' || true
+import os, shutil, sys
+src, home = sys.argv[1:]
+data = os.path.join(home, ".config/LIFEOS/USER")
+pairs = [(d, os.path.join(home, ".claude", d)) for d in ("LIFEOS", "skills", "hooks", "agents", "commands", "workflows")]
+if not os.path.exists(os.path.join(data, ".git")):  # a git tree there holds someone's own files
+    pairs.append(("USER", data))
+for name, dst in pairs:
+    for root, _, files in os.walk(os.path.join(src, name)):
+        if "package.json" in files:
+            shutil.rmtree(os.path.join(dst, os.path.relpath(root, os.path.join(src, name)), "node_modules"), ignore_errors=True)
+        for f in files:
+            a = os.path.join(root, f)
+            b = os.path.join(dst, os.path.relpath(a, os.path.join(src, name)))
+            try:
+                if os.path.islink(b) or os.path.getsize(b) >= os.path.getsize(a):
+                    continue
+                with open(a, "rb") as x, open(b, "rb") as y:
+                    short = y.read()
+                    if x.read(len(short)) == short:
+                        os.unlink(b)
+            except OSError:
+                pass
+PY
+}
+
+install_lifeos() {
+  if [[ $AGENTBOX_LIFEOS_INSTALL == off ]]; then
+    log "lifeos-install off (AGENTBOX_LIFEOS_INSTALL=off)"; return 0
+  fi
+  local payload=$AGENTBOX_LIFEOS_PAYLOAD state=$AGENTBOX_LIFEOS_STATE version=$HOME/.claude/LIFEOS/VERSION
+  local want have work report rc=0 step t0=$SECONDS
+  want=$(tr -d '[:space:]' 2>/dev/null <"$payload/install/LIFEOS/VERSION") || want=""
+  if [[ -f $version && ! -e $state.started ]]; then
+    have=$(tr -d '[:space:]' 2>/dev/null <"$version") || have=""
+    if [[ -z $want || $have == "$want" ]]; then
+      log "lifeos-install: kept LifeOS ${have:-?}"
+    else
+      log "lifeos-install: kept LifeOS ${have:-?}; the image has $want, never upgraded by itself (README §LifeOS)"
+    fi
+    return 0
+  fi
+  if [[ -z $want || ! -f $payload/Tools/InstallAll.ts ]]; then
+    log "lifeos-install: no LifeOS release at $payload; not installed"; return 0
+  fi
+  if ! command -v bun >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+    log "lifeos-install: bun or jq not installed; not installed"; return 0
+  fi
+  lifeos_home_bun
+  if ! mkdir -p "$(dirname "$state")" || ! lifeos_seed_permissions; then
+    log "lifeos-install: WARNING could not set the permissions in ~/.claude/settings.json; not installed"; return 0
+  fi
+  if [[ -e $state.started ]]; then
+    log "lifeos-install: the last install did not finish; trying again"
+    lifeos_clear_cut_off_copies
+  fi
+  if ! work=$(mktemp -d "$AGENTBOX_RUNTIME_DIR/lifeos-install.XXXXXX") || ! date -u +%FT%TZ >"$state.started"; then
+    log "lifeos-install: WARNING no place for the marker or the report; not installed"; return 0
+  fi
+  rm -f "$state.done"
+  # No package's install script runs: LifeOS's Mac desktop app would download Electron and
+  # compile node-pty, which has no compiler here. bun reads this from its global config only.
+  printf '[install]\nignoreScripts = true\n' >"$work/.bunfig.toml"
+  report=$work/report.json
+  log "lifeos-install: installing LifeOS $want (up to ${AGENTBOX_LIFEOS_INSTALL_TIMEOUT}s)"
+  # --mode fresh, or a half-finished tree would take the upgrade path. In the background, so a
+  # SIGTERM reaches shutdown() at once.
+  env HOME="$HOME" CLAUDE_CONFIG_DIR="$HOME/.claude" LIFEOS_CONFIG_DIR="$HOME/.config/LIFEOS" XDG_CONFIG_HOME="$work" \
+    timeout -k 10 "$AGENTBOX_LIFEOS_INSTALL_TIMEOUT" \
+    bun "$payload/Tools/InstallAll.ts" --yes --json --mode fresh --skill-root "$payload" \
+      --components "$LIFEOS_COMPONENTS" --decline-services "$LIFEOS_CORE_SERVICES" \
+    >"$report" 2>/dev/null </dev/null &
+  lifeos_install_pid=$!
+  wait "$lifeos_install_pid" || rc=$?
+  lifeos_install_pid=""
+  have=$(tr -d '[:space:]' 2>/dev/null <"$version") || have=""
+  if ((rc == 0)) && jq -e '.ok == true' "$report" >/dev/null 2>&1 && [[ $have == "$want" ]]; then
+    if printf '%s\n' "$want" >"$state.done" && rm -f "$state.started"; then
+      log "lifeos-install: LifeOS $want installed in $((SECONDS - t0))s"
+    else
+      log "lifeos-install: WARNING installed, but could not write $state.done; the next start installs again"
+    fi
+  elif ((rc == 124 || rc == 137)); then
+    log "lifeos-install: WARNING stopped after ${AGENTBOX_LIFEOS_INSTALL_TIMEOUT}s; starting without a finished LifeOS, the next start tries again"
+  else
+    # Only the step's name: the report holds paths and every child's output.
+    step=$(jq -r '[.steps[]? | select(.status == "failed") | .name][0] // "unknown" | tostring | .[:40]' "$report" 2>/dev/null) || step=""
+    log "lifeos-install: WARNING failed (exit $rc, step ${step:-unknown, no readable report}); starting without a finished LifeOS, the next start tries again"
+  fi
+  rm -rf "$work"
+}
+
+# Approvals stay as strict as before LifeOS: nothing from its permissions.allow list may run
+# without asking. Every start, wherever install_lifeos ran, because three files can bring the
+# list back:
+#   settings.json         what Claude reads
+#   settings.system.json  LifeOS's half; a fresh install has none, an upgrade places it
+#   USER/CONFIG/settings.user.json  the user's half, which may come from another machine
+# LifeOS's SessionStart hook rebuilds the first from the other two (MergeSettings.ts). So the
+# list goes from the first two, and the user's half gets {"__merge": "remove"}, or, when
+# entries of this machine's own are to stay, exactly those (an array there replaces LifeOS's).
+# It also may not turn prompts off (the automode component's three keys) unless settings.json
+# already does, nor define `hooks` without tetherd's, which the merge would then drop.
+lifeos_approvals() {
+  local state=$AGENTBOX_LIFEOS_STATE claude=$HOME/.claude user keep rc what=""
+  [[ -e $state.started || -e $state.done ]] || return 0
+  local settings=$claude/settings.json system=$claude/settings.system.json
+  local shipped=$AGENTBOX_LIFEOS_PAYLOAD/install/settings.system.json
+  if ! command -v jq >/dev/null 2>&1; then
+    log "lifeos-approvals: WARNING jq not installed; LifeOS's allow list not checked"; return 0
+  fi
+  [[ -e $settings ]] || printf '{}\n' >"$settings" 2>/dev/null || true
+  # Every list LifeOS brought, minus what this machine allowed before the install.
+  # shellcheck disable=SC2016  # the $ are jq's
+  if ! keep=$(jq -c -n --slurpfile live "$settings" \
+      --slurpfile a <(cat "$shipped" 2>/dev/null || true) --slurpfile b <(cat "$system" 2>/dev/null || true) \
+      --slurpfile before <(cat "$state.allow-before" 2>/dev/null || true) '
+        (([$a[], $b[]] | map(.permissions.allow // []) | add // []) - ($before[0] // [])) as $lifeos
+        | ($live[0].permissions.allow // []) - $lifeos' 2>/dev/null); then
+    log "lifeos-approvals: WARNING $settings or a LifeOS settings file is not usable JSON; not checked"; return 0
+  fi
+  rc=0
+  # shellcheck disable=SC2016
+  json_edit "$settings" --argjson keep "$keep" '
+    if .permissions.allow == null then . elif $keep == [] then del(.permissions.allow) else .permissions.allow = $keep end' || rc=$?
+  ((rc == 0)) && what+=" settings.json"
+  ((rc == 1)) && { log "lifeos-approvals: WARNING could not rewrite $settings"; return 0; }
+  if [[ -f $system ]]; then
+    rc=0; json_edit "$system" 'del(.permissions.allow)' || rc=$?
+    ((rc == 0)) && what+=" settings.system.json"
+    ((rc == 1)) && log "lifeos-approvals: WARNING could not rewrite $system"
+  fi
+  user=$claude/LIFEOS/USER
+  [[ -d $user ]] || user=$HOME/.config/LIFEOS/USER
+  if [[ -d $user ]]; then
+    user=$user/CONFIG/settings.user.json
+    if [[ ! -e $user ]]; then mkdir -p "$(dirname "$user")" 2>/dev/null && printf '{}\n' >"$user" 2>/dev/null || true; fi
+    rc=0
+    # shellcheck disable=SC2016
+    json_edit "$user" --argjson keep "$keep" --slurpfile live "$settings" --arg hooks "$AGENTBOX_CLAUDE_HOOKS" \
+      --slurpfile w <(cat "$AGENTBOX_CLAUDE_HOOKS_FILE" 2>/dev/null || true) "$claude_hooks_jq"'
+      def entries: if type == "array" then . elif type == "object" then (.values? // []) else [] end;
+      .permissions.allow = (if $keep == [] then {"__merge": "remove"} else $keep end)
+      | if .permissions.defaultMode != $live[0].permissions.defaultMode then del(.permissions.defaultMode) else . end
+      | reduce ("skipDangerousModePermissionPrompt", "skipAutoPermissionPrompt") as $k
+          (.; if .[$k] == true and $live[0][$k] != true then del(.[$k]) else . end)
+      | if (.hooks | type) == "object" and $hooks != "off" then
+          reduce (($w[0].hooks // {}) | keys_unsorted[]) as $k
+            (.; if (.hooks[$k] | entries | has_tetherd) then .
+                elif (.hooks[$k] | type) == "object" and .hooks[$k].__merge == "append"
+                then .hooks[$k].values += $w[0].hooks[$k]
+                else .hooks[$k] = ((.hooks[$k] | entries) + $w[0].hooks[$k]) end)
+        else . end' || rc=$?
+    ((rc == 0)) && what+=" settings.user.json"
+    ((rc == 1)) && log "lifeos-approvals: WARNING could not rewrite LifeOS's settings.user.json"
+  fi
+  log "lifeos-approvals: LifeOS's allow list is out${what:+; rewrote$what}"
 }
 
 # --- 1. herdr ------------------------------------------------------------------------
@@ -1012,6 +1243,8 @@ shutdown() {  # [exit code]
   stopping=1
   log "shutdown: stopping herd, agents, tetherd and herdr (up to ${AGENTBOX_STOP_TIMEOUT}s)"
   local p agent deadline=$((SECONDS + AGENTBOX_STOP_TIMEOUT))
+  # Still installing LifeOS: nothing else runs yet, and the next start tries again.
+  if [[ -n $lifeos_install_pid ]]; then kill -TERM "$lifeos_install_pid" 2>/dev/null || true; fi
   # A resume still in progress stops here; its plans keep their saved state. A
   # herdr call it leaves behind ends with the server below.
   if [[ -n $resume_pid ]] && kill -0 "$resume_pid" 2>/dev/null; then
@@ -1055,6 +1288,8 @@ main() {
   nb_key=${NB_SETUP_KEY:-}
   unset NB_SETUP_KEY
   prune_sessions
+  install_lifeos || true
+  lifeos_approvals || true
   setup_claude_hooks || true
   start_herdr || exit 1
   setup_git_ssh || true

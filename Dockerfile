@@ -302,6 +302,28 @@ RUN uv python install --no-bin "$(cat server/.python-version)" \
  && UV_OFFLINE=1 uvx --from actionlint-py actionlint -version \
  && rm -rf /tmp/jv-offline
 
+# --- lifeos: LifeOS's release, installed on a home volume that has none by the entrypoint
+# (README §LifeOS). Public on GitHub, MIT, so no token. Pinned to the commit of the tag
+# v8.761.0. Do NOT take v10 or later as it is: it dropped LIFEOS_SYSTEM_PROMPT.md, which the
+# `lifeos` command needs. Fetched at depth 1 by commit: the full history is over 500 MB. Only the
+# LifeOS/ directory (about 50 MB) goes on, without .git. The modes are set here because the
+# installer copies them: `agent` can read the tree and, not owning it, never write it.
+FROM sources AS lifeos
+ARG LIFEOS_VERSION=8.761.0
+ARG LIFEOS_REF=fb9aef4640a73feae4c2e6483b26f58491ce2665
+ARG LIFEOS_REPO=https://github.com/danielmiessler/LifeOS.git
+RUN git init --quiet lifeos \
+ && git -C lifeos fetch --quiet --depth 1 "$LIFEOS_REPO" "${LIFEOS_REF}" \
+ && git -C lifeos -c advice.detachedHead=false checkout --quiet FETCH_HEAD \
+ && test "$(git -C lifeos rev-parse HEAD)" = "${LIFEOS_REF}" \
+ && test "$(tr -d '[:space:]' < lifeos/LifeOS/install/LIFEOS/VERSION)" = "${LIFEOS_VERSION}" \
+ && test -f lifeos/LifeOS/install/LIFEOS/LIFEOS_SYSTEM_PROMPT.md \
+ && test -f lifeos/LifeOS/Tools/InstallAll.ts \
+ && mkdir -p /out \
+ && cp -r lifeos/LifeOS /out/lifeos \
+ && rm -rf /out/lifeos/.git \
+ && chmod -R u=rwX,go=rX /out/lifeos
+
 # --- pgdg: the PostgreSQL Global Development Group's apt repo, for postgresql-16 (Debian trixie
 # ships 17 only; jarvis-voice's tests want 16's pg_dump and server). The key is fetched here and
 # accepted only if it is the one key with PGDG's published fingerprint; the final stage gets
@@ -433,6 +455,8 @@ COPY --from=jarvis-testenv /opt/uv/python /opt/uv/python
 COPY --from=jarvis-testenv --chown=1000:1000 /opt/uv/cache /opt/uv/cache
 # tether's Go modules as a file:// proxy (GOPROXY above; README §Go module cache). Root-owned.
 COPY --from=gomod /out/go-mod-seed /opt/go-mod-seed
+# LifeOS's release, for the entrypoint's install_lifeos (README §LifeOS). Root-owned.
+COPY --from=lifeos /out/lifeos /opt/lifeos
 # Often changing copies, last.
 COPY --from=herd /out/usr/local/ /usr/local/
 COPY --from=tetherd /out/bin/tetherd /usr/local/bin/tetherd
