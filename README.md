@@ -80,11 +80,24 @@ agentbox-pc, it is the claim `agentbox-cache`, so saved builds survive a restart
 
 The claim's storage (`local-path`) enforces no size, so at each start, in the background, the
 entrypoint's `start_cache_trim` measures the folder. Over `AGENTBOX_CACHE_MAX_GB` (GiB, default 20; 15 on agentbox-pc)
-it removes Go build entries, longest unused first, until the folder fits, and logs one line
-(`agentbox: cache: ...`). Under it, it does nothing and says nothing. It runs at a start only, so
+it clears, in this order, and stops as soon as the folder fits:
+
+1. Go build entries, longest unused first;
+2. with none left and still over, all of npm's cache;
+3. still over after that, all Go modules, the slowest to fetch again.
+
+It logs one line saying what went (`agentbox: cache: ...`). Under the limit, it does nothing and says nothing. It runs at a start only, so
 between restarts the folder can grow past the limit; Go itself drops build entries unused for five
-days. Go modules and npm's downloads count but are never removed: when they alone are over the
-limit, the line says "still over" and emptying the folder is up to you.
+days. If the line says "still over", something else fills the folder, or could not be deleted:
+empty it by hand, as below.
+
+Go does not re-check a module it has unpacked, so npm and the modules are never deleted in place:
+each is first renamed to a `removing-*` folder beside it, in one step, and deleted there. If the
+pod stops half-way, the next start deletes what is left of that folder, also under the limit.
+
+**A build that is running when the modules go can fail once; run it again.** The clean-up starts
+just before the saved agents resume, so one of them may be building already. The same goes for
+an npm install, and a tool started with `npx` runs from npm's cache, so it may need a restart.
 
 **Emptying it is always safe.** Go and npm check their own entries and fetch or build again what is
 missing or was cut off half-written, so nothing in there is worth keeping but time. If a build

@@ -2,8 +2,9 @@
 
 The folder is /var/cache/agentbox in the pod (Go's build cache, Go's modules, npm's cache),
 on a claim that enforces no size. Rules: a small cache is left alone without a word; a big one
-loses its oldest build entries, and only those, until it fits; it never leaves its folder; and
-it never delays, fails or holds up the harness.
+loses its oldest build entries until it fits, and only when that is not enough all of npm, then all
+of go-mod, each moved aside before it is deleted; it never leaves its folder; and it never delays,
+fails or holds up the harness.
 """
 import os
 import shutil
@@ -57,6 +58,9 @@ class CacheTrim(unittest.TestCase):
     def files(self):
         return {str(p.relative_to(self.cache)) for p in self.cache.rglob("*") if p.is_file()}
 
+    def tops(self):
+        return {p.name for p in self.cache.iterdir()}
+
     # -- size --------------------------------------------------------------------------------
     def test_small_or_empty_does_nothing_and_says_nothing(self):
         self.assertEqual(self.run_trim(), "")
@@ -88,13 +92,81 @@ class CacheTrim(unittest.TestCase):
         self.assertEqual(self.files(), {"go-build/bb/2-d"})
         self.assertFalse((self.cache / "go-build/aa/1-d").exists())
 
-    def test_modules_npm_and_gos_own_files_count_but_stay(self):
-        keep = [self.entry("go-mod/x@v1/a.go", 600, 90, self.cache), self.entry("npm/_cacache/b", 600, 90, self.cache),
-                self.entry("fuzz/pkg/c", 10, 90), self.entry("trim.txt", 1, 90)]
+    def test_build_entries_alone_are_enough(self):
+        self.entry("go-mod/x@v1/a.go", 400, 90, self.cache)
+        self.entry("npm/_cacache/b", 400, 90, self.cache)
+        self.entry("aa/1-d", 400, 1)
+        out = self.run_trim()
+        self.assertEqual(self.files(), {"go-mod/x@v1/a.go", "npm/_cacache/b"})
+        self.assertIn("removed 1 ", out)
+        self.assertNotIn("emptied", out)
+
+    def test_npm_goes_next_and_modules_stay(self):
+        self.entry("go-mod/x@v1/a.go", 600, 90, self.cache)
+        self.entry("npm/_cacache/b", 600, 1, self.cache)
         self.entry("aa/1-d", 100, 1)
+        out = self.run_trim()
+        self.assertEqual(self.files(), {"go-mod/x@v1/a.go"})
+        self.assertRegex(out, r"removed 1 .*emptied npm,")
+        self.assertNotIn("still over", out)
+        self.assertEqual(self.tops(), {"go-build", "go-mod"})
+        self.assertEqual(self.run_trim(), "")  # it fits now: the next start has nothing to do
+
+    def test_modules_go_last(self):
+        self.entry("go-mod/x@v1/a.go", 1200, 1, self.cache)
+        self.entry("npm/_cacache/b", 100, 90, self.cache)
+        out = self.run_trim()
+        self.assertEqual(self.tops(), set())
+        self.assertIn("emptied npm and go-mod,", out)
+        self.assertNotIn("build entries", out)  # there were none
+
+    def test_gos_own_files_and_unknown_folders_count_but_stay(self):
+        keep = [self.entry("fuzz/pkg/c", 10, 90), self.entry("trim.txt", 1, 90), self.entry("other/x", 1200, 90, self.cache)]
+        self.entry("npm/b", 10, 1, self.cache)
         out = self.run_trim()
         self.assertEqual(self.files(), {str(p.relative_to(self.cache)) for p in keep})
         self.assertIn("still over", out)
+
+    # -- emptying as a whole -------------------------------------------------------------------
+    def read_only_modules(self, top="go-mod"):
+        """Like Go's: files and directories without write permission, here the top one too."""
+        self.entry(f"{top}/ex.org/x@v1/sub/a.go", 700, 1, self.cache)
+        self.entry(f"{top}/ex.org/x@v1/b.go", 700, 1, self.cache)
+        for path in [*(self.cache / top).rglob("*"), self.cache / top]:
+            path.chmod(0o555 if path.is_dir() else 0o444)
+
+    def test_read_only_modules(self):
+        self.read_only_modules()
+        self.assertIn("emptied go-mod,", self.run_trim())
+        self.assertEqual(self.tops(), set())
+
+    def test_a_cut_off_run_leaves_no_partial_cache_and_the_next_start_finishes_it(self):
+        fake = self.tmp / "bin"
+        fake.mkdir()
+        (fake / "cut.py").write_text(
+            "import os, signal, sys\nreal, sys.argv = os.unlink, sys.argv[1:]\n"
+            "def unlink(*a, **k):\n    real(*a, **k)\n    os.kill(os.getpid(), signal.SIGTERM)\n"
+            "os.unlink = unlink\nexec(sys.stdin.read())\n")
+        (fake / "python3").write_text(f'#!/bin/bash\nexec {sys.executable} {fake}/cut.py "$@"\n')
+        (fake / "python3").chmod(0o755)
+        self.read_only_modules()
+        steps = 'start_cache_trim "$2"; wait "$cache_trim_pid" || echo "agentbox: cache: exit $?"'
+        self.assertIn("exit 143", self.run_trim(steps=steps, path=f"{fake}:{PATH}"))
+        (left,) = self.tops()  # half of it is still there, but not where Go looks
+        self.assertEqual(len(self.files()), 1)
+        self.assertNotIn(left, ("go-build", "go-mod", "npm"))
+        self.assertFalse(left.startswith("."), "README's rm -rf /var/cache/agentbox/* would miss it")
+        self.entry("go-mod/y@v1/a.go", 100, 1, self.cache)  # Go filled a new one meanwhile
+        self.assertIn("cut off", self.run_trim())  # under the limit
+        self.assertEqual(self.files(), {"go-mod/y@v1/a.go"})
+        self.assertEqual(self.tops(), {"go-mod"})
+        self.assertEqual(self.run_trim(), "")
+
+    def test_a_leftover_goes_before_anything_is_measured(self):
+        self.entry("removing-x/npm/a", 1200, 1, self.cache)
+        self.entry("aa/1-d", 400, 9)
+        self.run_trim()
+        self.assertEqual(self.files(), {"go-build/aa/1-d"})
 
     def test_a_limit_that_is_no_number_changes_nothing(self):
         self.entry("aa/1-d", 2000, 9)
@@ -129,6 +201,23 @@ class CacheTrim(unittest.TestCase):
         (self.cache / "go-build").symlink_to(self.outside)
         self.entry("go-mod/big", 2000, 9, self.cache)
         self.run_trim()
+
+    def test_links_in_npm_and_modules_are_not_followed(self):
+        (self.outside / "ab").chmod(0o555)
+        self.addCleanup((self.outside / "ab").chmod, 0o755)
+        for top in ("npm", "go-mod", "removing-x"):
+            self.entry(f"{top}/big", 1200, 1, self.cache)
+            (self.cache / top / "dir").symlink_to(self.outside / "ab")
+            (self.cache / top / "file").symlink_to(self.outside / "ab/old-d")
+        self.run_trim()  # checks the outside file itself
+        self.assertEqual(self.tops(), set())
+        self.assertEqual((self.outside / "ab").stat().st_mode & 0o777, 0o555)
+        # Nor when a cache, or what looks like a leftover, is itself a link.
+        for top in ("npm", "go-mod", "removing-y"):
+            (self.cache / top).symlink_to(self.outside)
+        self.entry("other/x", 1200, 1, self.cache)
+        self.assertIn("still over", self.run_trim())
+        self.assertEqual((self.outside / "ab").stat().st_mode & 0o777, 0o555)
 
     def test_main_names_the_pods_folder_and_the_base_puts_the_caches_there(self):
         main = ENTRYPOINT.read_text().split("\nmain() {", 1)[1]
