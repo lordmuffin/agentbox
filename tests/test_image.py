@@ -331,6 +331,16 @@ class FederationShell(unittest.TestCase):
                 self.assertEqual(out, {})
                 self.assertIn("tetherd federation satellite off", logs[-1])
 
+    def test_hub_sessions_goes_with_the_satellite(self):
+        # tetherd exits on --hub-sessions without --hub-url, so a satellite with no hub secret would not start.
+        logs, out = self.federate(TETHER_HUB_URL="https://hub.example", TETHER_HUB_SECRET_FILE=f"{self.tmp}/mnt/nope",
+                                  TETHER_HUB_SESSIONS="true")
+        self.assertEqual(out, {})
+        self.assertIn("tetherd federation satellite off", logs[-1])
+        logs, out = self.federate(TETHER_HUB_URL="https://hub.example", TETHER_HUB_SESSIONS="true",
+                                  TETHER_HUB_SECRET_FILE=str(self.secret("hub", "d" * 64)))
+        self.assertEqual(out["TETHER_HUB_SESSIONS"], "true")
+
     def test_no_federation_settings_log_nothing(self):
         self.assertEqual(self.federate(), ([], {}))
 

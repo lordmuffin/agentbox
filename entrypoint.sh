@@ -814,7 +814,7 @@ federation_secrets() {  # after TETHER_HMAC_SECRET_FILE is the private copy
     if [[ -n ${TETHER_HUB_URL:-}${TETHER_HUB_SECRET_FILE:-}${TETHER_SATELLITE_NAME:-} ]]; then
       log "tetherd federation: TETHER_SATELLITES makes this a hub; ignoring TETHER_HUB_URL, TETHER_HUB_SECRET_FILE and TETHER_SATELLITE_NAME"
     fi
-    unset TETHER_HUB_URL TETHER_HUB_SECRET_FILE TETHER_SATELLITE_NAME TETHER_HUB_HANDOFF_TIMEOUT
+    unset TETHER_HUB_URL TETHER_HUB_SECRET_FILE TETHER_SATELLITE_NAME TETHER_HUB_HANDOFF_TIMEOUT TETHER_HUB_SESSIONS
     IFS=, read -ra entries <<<"$TETHER_SATELLITES"
     for raw in "${entries[@]}"; do
       [[ -n $(trim "$raw") ]] || continue
@@ -862,7 +862,7 @@ federation_secrets() {  # after TETHER_HMAC_SECRET_FILE is the private copy
     log "tetherd federation satellite of $TETHER_HUB_URL as ${TETHER_SATELLITE_NAME:-the host name}"
   else
     log "tetherd federation satellite off: needs TETHER_HUB_URL and a secret of at least 32 bytes, not the HMAC key, at ${TETHER_HUB_SECRET_FILE:-(TETHER_HUB_SECRET_FILE unset)}"
-    unset TETHER_HUB_URL TETHER_HUB_SECRET_FILE TETHER_SATELLITE_NAME TETHER_HUB_HANDOFF_TIMEOUT
+    unset TETHER_HUB_URL TETHER_HUB_SECRET_FILE TETHER_SATELLITE_NAME TETHER_HUB_HANDOFF_TIMEOUT TETHER_HUB_SESSIONS
   fi
 }
 
