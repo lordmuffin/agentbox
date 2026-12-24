@@ -6,5 +6,5 @@ kind: Component
 # the last release, so main renders and lints. Never edit it on a deploy branch.
 images:
   - name: git.apj.dev/lordmuffin/agentbox
-    newTag: v0.3.81
-    digest: sha256:09452fadf129f11a2fb28247145d65609db502aaba49c12cb9900902783c3c74
+    newTag: sha-8fa1e4a
+    digest: sha256:2946f8c540d8139a8428a28b8dd4444fe296c2e978856a8b93b212a67f17d926
