@@ -328,13 +328,9 @@ spec:
         - name: TETHER_OVERLAP_INTERVAL
           value: 5m
         - name: TETHER_TSF
-          value: "false"
-        - name: TETHER_TSF_CLASSIFIER_URL
-          value: https://litellm-proxy.lab.apj.dev
-        - name: TETHER_TSF_CLASSIFIER_MODEL
-          value: heavy
-        - name: TETHER_TSF_CLASSIFIER_TIMEOUT
-          value: 180s
+          value: "true"
+        - name: TETHER_TSF_FROM_HUB
+          value: "true"
         - name: TETHER_TSF_REPOS
           value: lordmuffin/tether=/home/agent/git/tether
         - name: TETHER_TSF_ALLOW_PR
@@ -397,6 +393,9 @@ spec:
         volumeMounts:
         - mountPath: /run/secrets/agentbox/tether-hub
           name: tether-hub
+          readOnly: true
+        - mountPath: /run/secrets/agentbox/tsf-forge-token
+          name: tsf-forge-token
           readOnly: true
         - mountPath: /home/agent
           name: home
@@ -556,6 +555,14 @@ spec:
             path: secret
           optional: true
           secretName: agentbox-tether-hub-secret
+      - name: tsf-forge-token
+        secret:
+          defaultMode: 256
+          items:
+          - key: token
+            path: token
+          optional: true
+          secretName: agentbox-tsf-forge-token
       - emptyDir:
           sizeLimit: 8Gi
         name: tmp
@@ -813,3 +820,11 @@ metadata:
   namespace: agentbox-hub
 spec:
   itemPath: vaults/HomeLab/items/agentbox-hub-tether-hub-secret
+---
+apiVersion: onepassword.com/v1
+kind: OnePasswordItem
+metadata:
+  name: agentbox-tsf-forge-token
+  namespace: agentbox-hub
+spec:
+  itemPath: vaults/HomeLab/items/agentbox-tsf-forge-token

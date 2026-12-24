@@ -2,25 +2,28 @@ apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 # What makes an agentbox a coding SATELLITE of the multi-tenant Tether hub, shared by
 # ../../agentbox-hub and ../../agentbox-pc so the two stay the same machine. It turns ../../base
-# into a pod that dials out to the hub and serves nothing, with the ticket-to-merge factory built in and
-# switched off (../factory-on switches it on, in one box):
+# into a pod that dials out to the hub and serves nothing, with the ticket-to-merge factory on and its runs
+# from the hub:
 #   the delete patches below  objects a satellite has no use for
 #   satellite.yaml            hub-only settings out, satellite settings in, the cache claim
 #   no-listener.yaml          the port and annotation of a proxy listener that isn't there
 #   egress.yaml               the shorter egress allowlist
+#   onepassworditem-tsf-forge-token.yaml  the token the factory's runs push and open pull requests with
 # Each overlay brings what is its own: namespace, image channel, TETHER_SATELLITE_NAME, node,
 # sizes, the claim agentbox-cache, and its own 1Password items (the item paths of ../../base are
 # the live instance's, so an overlay must replace every one; tests/deploy checks).
 #
 # ANDREW'S PERSONAL LifeOS FILES ARE NOT IN HERE and must not be: only ../../agentbox-hub adds
 # them. An overlay on this component has none, rather than having them taken out again.
+resources:
+  - onepassworditem-tsf-forge-token.yaml
 patches:
   # Objects of ../../base a satellite does not carry, each deleted from the render (the
   # base is shared with the live instance and stays as it is). One entry per object:
   # kustomize panics on several $patch: delete documents in one patch. deploy/README.md
   # §Hub instance says why for each group; tests/deploy pins the list.
-  # A satellite is not a hub: nothing here serves the PWA, signs a tenant in or takes webhooks. The
-  # one box that takes the factory's webhook gets that back from ../factory-on.
+  # A satellite is not a hub: nothing here serves the PWA, signs a tenant in or takes webhooks,
+  # the factory's included: the hub takes the tickets.
   - patch: |-
       $patch: delete
       apiVersion: onepassword.com/v1
@@ -78,8 +81,7 @@ patches:
       kind: OnePasswordItem
       metadata:
         name: agentbox-netbird-setup-key
-  # The replay bench is only in the box that takes the tickets (../factory-on). The factory itself is
-  # in every box, switched off (satellite.yaml).
+  # The replay bench is only in ../../agentbox-pc (its tsf-bench/).
   - patch: |-
       $patch: delete
       apiVersion: v1

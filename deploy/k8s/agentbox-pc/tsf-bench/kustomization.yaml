@@ -1,0 +1,16 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+# The factory's replay bench (tether docs/tsf.md "The replay bench"): a throwaway clone of tether that probes
+# and the improver work in. On in this box only, as before the hub took the tickets; it has nothing to do
+# with the tickets themselves. Applied after ../../components/satellite, which takes it out of the base.
+resources:
+  # A copy of ../../base's: kustomize lets no component read a file outside its own directory.
+  # tests/deploy (PcBench) fails when it differs.
+  - configmap.yaml
+patches:
+  - path: statefulset.yaml
+    target:
+      group: apps
+      version: v1
+      kind: StatefulSet
+      name: agentbox

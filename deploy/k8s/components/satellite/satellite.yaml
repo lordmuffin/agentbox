@@ -79,34 +79,31 @@ spec:
             # boxes run a tetherd with tether #789 (idle work trees cost no git).
             - name: TETHER_OVERLAP_INTERVAL
               value: 5m
-            # --- the factory: built in, OFF ----------------------------------------
-            # Tether's ticket-to-merge pipeline (tether docs/tsf.md, deploy/README.md §The factory).
-            # Every box carries the settings of the work itself; ../factory-on switches ONE box on.
-            # While TETHER_TSF is false tetherd reads none of the others (it does not even check
-            # them) and offers no webhook route. The values are the ones agentbox-0 runs with in
-            # homelab-gitops apps/services/agentbox/statefulset.yaml, not ../../base's older ones.
+            # --- the factory: on, its runs from the hub ----------------------------
+            # Tether's ticket-to-merge pipeline (tether docs/tsf.md "One factory over every machine",
+            # deploy/README.md §The factory). The hub takes the webhook, classifies the ticket and hands the
+            # run to the box with room, so a box has no webhook secret, no classifier and no listener.
+            # FROM_HUB needs TETHER_TSF, TETHER_HUB_URL and TETHER_HUB_SESSIONS (above): without a hub secret
+            # entrypoint.sh turns the factory off and tetherd starts. A tetherd from before tether #801
+            # ignores FROM_HUB: it is set as a variable, never as a flag, which such a tetherd refuses.
             # TETHER_TSF_ALLOW_MERGE stays unset: a run ends in a pull request at most.
             - name: TETHER_TSF
-              value: "false"
-            # "heavy" can take over a minute per ticket; tetherd's 15s default rejected them all.
-            - name: TETHER_TSF_CLASSIFIER_URL
-              value: https://litellm-proxy.lab.apj.dev
-            - name: TETHER_TSF_CLASSIFIER_MODEL
-              value: heavy
-            - name: TETHER_TSF_CLASSIFIER_TIMEOUT
-              value: 180s
+              value: "true"
+            - name: TETHER_TSF_FROM_HUB
+              value: "true"
             # A repository in this list is one the factory can push a branch to, so one at a time.
-            # The checkout must exist, with an origin on git.apj.dev.
+            # The checkout must exist, with an origin on git.apj.dev (entrypoint.sh says when not).
             - name: TETHER_TSF_REPOS
               value: lordmuffin/tether=/home/agent/git/tether
             - name: TETHER_TSF_ALLOW_PR
               value: "1"
             - name: TETHER_TSF_FORGE_URL
               value: https://git.apj.dev
-            # The file is mounted by ../factory-on only.
+            # Optional: without it a run ends ready for review ("tetherd tsf pull requests off").
             - name: TETHER_TSF_FORGE_TOKEN_FILE
               value: /run/secrets/agentbox/tsf-forge-token/token
-            # tetherd's own default, written out: one run at a time.
+            # tetherd's own default, written out: one run at a time on each box. The hub gives a ticket to
+            # the box with the fewest runs, then the lowest load.
             - name: TETHER_TSF_MAX_RUNS
               value: "1"
             # An argv, no shell of tetherd's: sh only feeds the prompt file to Claude's stdin, so a
@@ -151,12 +148,18 @@ spec:
               $patch: delete
             - name: TETHER_JEV_KEY_FILE
               $patch: delete
-            # What only the box that takes the tickets has; ../factory-on puts it back there. Never
-            # TETHER_TSF_BENCH_REPO here: tetherd refuses to start on it while TETHER_TSF is false.
+            # The hub takes the webhook and classifies.
             - name: TETHER_INGRESS_SECRET_FILE
+              $patch: delete
+            - name: TETHER_TSF_CLASSIFIER_URL
+              $patch: delete
+            - name: TETHER_TSF_CLASSIFIER_MODEL
               $patch: delete
             - name: TETHER_TSF_CLASSIFIER_KEY_FILE
               $patch: delete
+            - name: TETHER_TSF_CLASSIFIER_TIMEOUT
+              $patch: delete
+            # The replay bench is on ../../agentbox-pc only (its tsf-bench/).
             - name: TETHER_TSF_BENCH_REPO
               $patch: delete
             # The arena is Andrew's experiment.
@@ -165,6 +168,9 @@ spec:
           volumeMounts:
             - mountPath: /run/secrets/agentbox/tether-hub
               name: tether-hub
+              readOnly: true
+            - mountPath: /run/secrets/agentbox/tsf-forge-token
+              name: tsf-forge-token
               readOnly: true
             - mountPath: /run/secrets/agentbox/tetherd-server
               $patch: delete
@@ -199,6 +205,14 @@ spec:
             items:
               - key: secret
                 path: secret
+        - name: tsf-forge-token
+          secret:
+            secretName: agentbox-tsf-forge-token
+            defaultMode: 0400
+            optional: true
+            items:
+              - key: token
+                path: token
         - name: tetherd-server
           $patch: delete
         - name: tether-vapid
