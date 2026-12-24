@@ -386,7 +386,8 @@ arrives through a `OnePasswordItem` in the tenant, as the live instance's do.
 Each is its own item, prefixed `agentbox-hub-`; the overlay patches every `itemPath`, and a test
 fails on any item the live render also reads, but one: `agentbox-lifeos-user-push`, which moves here
 from agentbox-0 with the hourly backup. That one and `lifeos-user-readonly-deploy-key` have no
-prefix; both are named in homelab-gitops `docs/lifeos-user-backup.md`.
+prefix; both are named in homelab-gitops `docs/lifeos-user-backup.md`. Nor has
+`agentbox-tsf-forge-token`, the factory's, which every box shares.
 **Items are not created here.** The Kubernetes Secret each makes is named as in the live
 namespace, in the namespace `agentbox-hub`.
 
@@ -400,13 +401,14 @@ namespace, in the namespace `agentbox-hub`.
 | `agentbox-hub-anthropic-api-key` (`credential`) | `agentbox-anthropic-api-key` | no | **new or none**: with it Claude Code bills the API; without it the pod uses a subscription login made once inside the pod (`claude login`, stored on the home volume). That login is its own, so decide whose account. |
 | `lifeos-user-readonly-deploy-key` (`private-key`) | `agentbox-lifeos-user-readonly` | no (without it the pod starts with LifeOS's blank personal files) | **new SSH key**, its public half a **read-only** deploy key on `lordmuffin/lifeos-user`. Never `agentbox-lifeos-user-push`'s: that one can write. With it, Andrew's personal LifeOS files are brought up to date in this pod at each start; `deploy/README.md` §Hub instance says how to take them out before anyone else gets access. |
 | `agentbox-lifeos-user-push` (`private-key`) | `agentbox-lifeos-user-push` | no (without it nothing backs these files up) | **the item agentbox-0's push uses**, nothing to make. **Stop agentbox-0's push before the release that brings this**: the files have one owner. |
+| `agentbox-tsf-forge-token` (`token`) | `agentbox-tsf-forge-token` | no (without it the factory's runs open no pull request) | **the item agentbox-0 uses**, nothing to make. |
 
 Not needed, so no item (the live instance has them): `agentbox-tether-app-session`,
 `agentbox-tether-seal`, `agentbox-tether-vapid`,
-`agentbox-tether-satellite-andrew-gamingpc` (hub-only); `agentbox-tether-ingress`,
-`agentbox-tsf-forge-token` and `LiteLLM Proxy Key - agentbox` (the ticket-to-merge factory is built in
-but off here, so its three items go to `agentbox-pc` alone; suggestions and Jev, which use the last one
-too, belong to the tetherd that serves the PWA; `TETHER_LITELLM_URL` is set, without a key); `NetBird Setup Key - agentbox` (see below);
+`agentbox-tether-satellite-andrew-gamingpc` (hub-only); `agentbox-tether-ingress` and
+`LiteLLM Proxy Key - agentbox` (the Tether hub takes the ticket-to-merge factory's webhook and classifies,
+§The factory's webhook; suggestions and Jev, which use the last one too, belong to the tetherd that serves
+the PWA; `TETHER_LITELLM_URL` is set, without a key); `NetBird Setup Key - agentbox` (see below);
 the op service account (no `tetherd
 secret` requests on a satellite; the base has no volume for it).
 
@@ -471,7 +473,7 @@ agentbox-hub.
 
 ### The 1Password items (HomeLab vault)
 
-None is made here. None is shared with another instance, except the factory's three. Fields and
+None is made here. None is shared with another instance, except the factory's forge token. Fields and
 values: `deploy/README.md` §PC instance and §The factory.
 
 - For the pod, required: `agentbox-pc-tether-hmac`, `agentbox-pc-registry-pull`,
@@ -482,9 +484,9 @@ values: `deploy/README.md` §PC instance and §The factory.
   was not pushed is lost with the PC. The command and where its public half goes: homelab-gitops
   `docs/agentbox.md` §Third instance.
 - For the pod, optional: `agentbox-pc-anthropic-api-key`.
-- For the ticket-to-merge factory, optional and **already there, nothing to make**: `agentbox-tether-ingress`,
-  `LiteLLM Proxy Key - agentbox` and `agentbox-tsf-forge-token`, the items agentbox-0 uses. The factory moves
-  from there to here with them.
+- For the ticket-to-merge factory, optional and **already there, nothing to make**:
+  `agentbox-tsf-forge-token`, the item agentbox-0 uses and agentbox-hub too. Not the webhook secret and not the
+  classifier's key: those are the hub's.
 - For Flux: `flux-tenant-agentbox-pc-deploy-key` (a read-only deploy key on `lordmuffin/agentbox`)
   and `flux-tenant-agentbox-pc-commit-status`.
 - None for Andrew's personal LifeOS files: this instance does not have them, so
@@ -497,16 +499,20 @@ name, operator tenant). The pod says `TETHER_SATELLITE_NAME=agentbox-pc`; the tw
 
 ### The factory's webhook
 
-`agentbox-pc` uses `k8s/components/factory-on`, so it is the one box that takes tickets. For Forgejo's
-webhook to reach it the platform must, in this order:
+It goes to the **Tether hub** and to no box (`deploy/README.md` §The factory). Both boxes take their runs from
+the hub over the stream they already hold, so nothing is routed to them. The platform's side is homelab-gitops
+branch `feat/hub-takes-tickets`: the hub takes the tickets (`TETHER_TSF_HAND_OUT`, the webhook secret, the
+classifier and its key, the repositories by name) and `POST https://tether-app.apj.dev/v1/ingress/events/forgejo`
+goes to the hub. In this order:
 
-1. reflect Secret `tetherd-server-tls` into namespace `agentbox-pc`, and have the certificate cover the name
-   Traefik asks for. Without the Secret the pod runs with no listener; when it appears, Reloader restarts the pod;
-2. send `POST https://tether-app.apj.dev/v1/ingress/events/forgejo` to Service `agentbox` in namespace
-   `agentbox-pc`, port 7443, mutual TLS with the same client certificate as today. Only pods of namespace
-   `traefik` are let in;
-3. switch the factory off on agentbox-0 **before** the release that carries this one, or both boxes are ready to
-   take tickets. Only the box the route points at gets the webhook, so the route decides in between.
+1. the hub runs a Tether with #801 and #811. It is always updated before the boxes;
+2. `feat/hub-takes-tickets` is applied, and the route goes to the hub. Tickets now wait in its line;
+3. the agentbox release that carries this. The other way round a ticket reaches a box that no longer answers
+   webhooks, and Forgejo does not send it again.
+
+After it, nothing on the platform needs to know `agentbox-pc` for the webhook: Secret `tetherd-server-tls` need
+not be reflected into that namespace any more, and Service `agentbox` and policy `agentbox-ingress` are gone from
+it (Flux prunes them, with the items `agentbox-tether-ingress` and `litellm-proxy-key`; the 1Password items stay).
 
 ### What the node must know
 

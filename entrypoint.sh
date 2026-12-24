@@ -208,6 +208,11 @@
 #                             TETHER_TSF_FORGE_TOKEN_FILE (pull requests, --tsf-allow-pr) gets a
 #                             0600 copy too; a missing token unsets it and TETHER_TSF_ALLOW_PR
 #                             (logged). The other TETHER_TSF_* pass through.
+#   TETHER_TSF_FROM_HUB       with TETHER_TSF: the runs come from the Tether hub, which takes the
+#                             webhook and classifies. The webhook secret, the classifier key and
+#                             its URL are then not needed and unset. Without a usable hub secret, or
+#                             with TETHER_HUB_SESSIONS off, TETHER_TSF, this and
+#                             TETHER_TSF_BENCH_REPO are unset (off, logged).
 #   TETHER_AUTO_MERGE_FORGE_URL, TETHER_AUTO_MERGE_FORGE_TOKEN_FILE  the Forgejo and the token that
 #                             the merge_pull_request tool merges with (tether docs/auto-merge.md;
 #                             unset: no such tool). The token gets a 0600 copy. Without a usable
@@ -809,7 +814,7 @@ federation_secrets() {  # after TETHER_HMAC_SECRET_FILE is the private copy
     if [[ -n ${TETHER_HUB_URL:-}${TETHER_HUB_SECRET_FILE:-}${TETHER_SATELLITE_NAME:-} ]]; then
       log "tetherd federation: TETHER_SATELLITES makes this a hub; ignoring TETHER_HUB_URL, TETHER_HUB_SECRET_FILE and TETHER_SATELLITE_NAME"
     fi
-    unset TETHER_HUB_URL TETHER_HUB_SECRET_FILE TETHER_SATELLITE_NAME TETHER_HUB_HANDOFF_TIMEOUT
+    unset TETHER_HUB_URL TETHER_HUB_SECRET_FILE TETHER_SATELLITE_NAME TETHER_HUB_HANDOFF_TIMEOUT TETHER_HUB_SESSIONS
     IFS=, read -ra entries <<<"$TETHER_SATELLITES"
     for raw in "${entries[@]}"; do
       [[ -n $(trim "$raw") ]] || continue
@@ -857,7 +862,7 @@ federation_secrets() {  # after TETHER_HMAC_SECRET_FILE is the private copy
     log "tetherd federation satellite of $TETHER_HUB_URL as ${TETHER_SATELLITE_NAME:-the host name}"
   else
     log "tetherd federation satellite off: needs TETHER_HUB_URL and a secret of at least 32 bytes, not the HMAC key, at ${TETHER_HUB_SECRET_FILE:-(TETHER_HUB_SECRET_FILE unset)}"
-    unset TETHER_HUB_URL TETHER_HUB_SECRET_FILE TETHER_SATELLITE_NAME TETHER_HUB_HANDOFF_TIMEOUT
+    unset TETHER_HUB_URL TETHER_HUB_SECRET_FILE TETHER_SATELLITE_NAME TETHER_HUB_HANDOFF_TIMEOUT TETHER_HUB_SESSIONS
   fi
 }
 
@@ -887,25 +892,43 @@ multi_tenancy() {
 # never stop tetherd: no webhook secret turns the pipeline off (and takes the replay bench with
 # it: tetherd exits on --tsf-bench-repo without --tsf), no classifier key turns the classifier
 # off (tetherd then acts on no event). Secrets are never logged.
+# With TETHER_TSF_FROM_HUB the hub takes the webhook and classifies: neither secret is needed, and
+# the settings for them go, so nothing is half configured. tetherd exits on it without --tsf,
+# --hub-url and --hub-sessions, so without a hub both go off together.
 tsf_secrets() {
-  [[ ${TETHER_TSF:-} =~ ^(1|t|T|true|TRUE|True)$ ]] || return 0
-  local copy classifier=off
-  if copy=$(private_copy "${TETHER_INGRESS_SECRET_FILE:-}" tsf-ingress.secret); then
-    export TETHER_INGRESS_SECRET_FILE=$copy
-  else
-    log "tetherd tsf off: no webhook secret at ${TETHER_INGRESS_SECRET_FILE:-(TETHER_INGRESS_SECRET_FILE unset)}"
-    unset TETHER_TSF TETHER_INGRESS_SECRET_FILE TETHER_TSF_BENCH_REPO; return 0
+  local on='^(1|t|T|true|TRUE|True)$' from_hub="" copy classifier=off
+  [[ ${TETHER_TSF_FROM_HUB:-} =~ $on ]] && from_hub=1
+  if ! [[ ${TETHER_TSF:-} =~ $on ]]; then
+    [[ -z $from_hub ]] || unset TETHER_TSF_FROM_HUB
+    return 0
   fi
-  if [[ -n ${TETHER_TSF_CLASSIFIER_KEY_FILE:-} ]]; then
-    if copy=$(private_copy "$TETHER_TSF_CLASSIFIER_KEY_FILE" tsf-classifier.key); then
-      export TETHER_TSF_CLASSIFIER_KEY_FILE=$copy
-    else
-      log "tetherd tsf classifier off: no key at $TETHER_TSF_CLASSIFIER_KEY_FILE (no event is acted on)"
-      unset TETHER_TSF_CLASSIFIER_URL TETHER_TSF_CLASSIFIER_KEY_FILE
+  if [[ -n $from_hub ]]; then
+    unset TETHER_INGRESS_SECRET_FILE TETHER_TSF_CLASSIFIER_KEY_FILE TETHER_TSF_CLASSIFIER_URL
+    # federation_secrets has run: no URL here means no usable hub secret.
+    if [[ -z ${TETHER_HUB_URL:-} ]] || ! [[ ${TETHER_HUB_SESSIONS:-} =~ $on ]]; then
+      log "tetherd tsf off: runs come from the hub, and this box is no satellite with TETHER_HUB_SESSIONS on"
+      unset TETHER_TSF TETHER_TSF_FROM_HUB TETHER_TSF_BENCH_REPO; return 0
     fi
+    log "tetherd tsf on (runs from the hub)"
+    tsf_checkouts
+  else
+    if copy=$(private_copy "${TETHER_INGRESS_SECRET_FILE:-}" tsf-ingress.secret); then
+      export TETHER_INGRESS_SECRET_FILE=$copy
+    else
+      log "tetherd tsf off: no webhook secret at ${TETHER_INGRESS_SECRET_FILE:-(TETHER_INGRESS_SECRET_FILE unset)}"
+      unset TETHER_TSF TETHER_INGRESS_SECRET_FILE TETHER_TSF_BENCH_REPO; return 0
+    fi
+    if [[ -n ${TETHER_TSF_CLASSIFIER_KEY_FILE:-} ]]; then
+      if copy=$(private_copy "$TETHER_TSF_CLASSIFIER_KEY_FILE" tsf-classifier.key); then
+        export TETHER_TSF_CLASSIFIER_KEY_FILE=$copy
+      else
+        log "tetherd tsf classifier off: no key at $TETHER_TSF_CLASSIFIER_KEY_FILE (no event is acted on)"
+        unset TETHER_TSF_CLASSIFIER_URL TETHER_TSF_CLASSIFIER_KEY_FILE
+      fi
+    fi
+    [[ -n ${TETHER_TSF_CLASSIFIER_URL:-} ]] && classifier=on
+    log "tetherd tsf on (classifier $classifier)"
   fi
-  [[ -n ${TETHER_TSF_CLASSIFIER_URL:-} ]] && classifier=on
-  log "tetherd tsf on (classifier $classifier)"
   # Pull requests (--tsf-allow-pr) need the forge token as a 0600 file too. Without a usable
   # one they go off (runs end ready for review) and the pipeline carries on.
   if [[ -n ${TETHER_TSF_FORGE_TOKEN_FILE:-} ]]; then
@@ -916,6 +939,27 @@ tsf_secrets() {
       unset TETHER_TSF_FORGE_TOKEN_FILE TETHER_TSF_ALLOW_PR
     fi
   fi
+}
+
+# One line for each checkout in TETHER_TSF_REPOS (owner/name=path,...) that a run cannot use. Nothing
+# makes the clone, and tetherd opens no pull request from an origin on another host name than the forge's.
+# Said only: it can be put right while tetherd runs. The origin is never printed, it may hold a password.
+tsf_checkouts() {
+  local raw name dir origin
+  local -a entries
+  IFS=, read -ra entries <<<"${TETHER_TSF_REPOS:-}"
+  for raw in "${entries[@]}"; do
+    name=$(trim "${raw%%=*}") dir=$(trim "${raw#*=}")
+    [[ $raw == *=* && $dir == /* ]] || continue
+    if [[ ! -e $dir/.git ]]; then
+      log "tetherd tsf: no checkout at $dir, every run for $name will fail; clone it (deploy/README.md, The factory)"
+      continue
+    fi
+    origin=$(git -C "$dir" config --get remote.origin.url 2>/dev/null) || origin=""
+    if [[ $origin == *git-ssh.apj.dev[:/]* ]]; then
+      log "tetherd tsf: the origin of $dir is on git-ssh.apj.dev, no pull request for $name can be opened; it must be on git.apj.dev (deploy/README.md, The factory)"
+    fi
+  done
 }
 
 # Self-merging (tether docs/auto-merge.md): the forge that `merge_pull_request` merges on. tetherd

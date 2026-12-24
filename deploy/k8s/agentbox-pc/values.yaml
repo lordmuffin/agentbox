@@ -20,7 +20,7 @@
 # The 2 CPU request is on purpose, unlike agentbox-hub's 250m: up to six Forgejo runners with
 # 4 CPUs each share this node, and under load a pod gets CPU in proportion to its request, so
 # this keeps the sessions' share.
-# The limits are 8 CPUs and 12Gi because this box also runs the factory (../components/factory-on)
+# The limits are 8 CPUs and 12Gi because this box also runs tickets, one at a time (deploy/README.md §The factory),
 # beside up to two sessions: agentbox-0, where the factory comes from, had 14Gi, and 4 CPUs and 6Gi
 # were sized for the sessions alone. The PC has 24 threads and 64 GB. A limit reserves nothing: with
 # all six runners busy (24 CPUs) everyone shares by request, and the requests stay as they were.

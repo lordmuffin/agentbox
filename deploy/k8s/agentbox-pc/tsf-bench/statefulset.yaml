@@ -1,0 +1,65 @@
+# The replay bench's setting and the init container that makes its repository (strategic merge patch); both
+# are ../../base's own, held to it by tests/deploy (PcBench).
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: agentbox
+spec:
+  template:
+    spec:
+      initContainers:
+        # Makes the replay bench's repository before tetherd needs it: a throwaway clone of tether, and
+        # an empty checkout when the clone fails. It never fails the pod.
+        - name: tsf-bench-init
+          image: alpine/git:v2.54.0
+          command: ["/bin/sh", "/opt/tsf-bench-init/init.sh"]
+          env:
+            - name: BENCH_DIR
+              value: /home/agent/git/tsf-bench
+            - name: BENCH_URL
+              value: ssh://git@git-ssh.apj.dev/lordmuffin/tether.git
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: home
+              mountPath: /home/agent
+            - name: runtime
+              mountPath: /run/agentbox
+            - name: tsf-bench-init-script
+              mountPath: /opt/tsf-bench-init
+              readOnly: true
+            # alpine/git has no passwd entry for uid 1000 and ssh refuses to run without one.
+            - name: tsf-bench-init-script
+              mountPath: /etc/passwd
+              subPath: passwd
+              readOnly: true
+            - name: git-ssh
+              mountPath: /run/secrets/agentbox/git-ssh
+              readOnly: true
+            - name: git-ssh-known-hosts
+              mountPath: /run/secrets/agentbox/git-ssh-known-hosts
+              readOnly: true
+      containers:
+        - name: agentbox
+          env:
+            # Only beside TETHER_TSF: tetherd refuses to start on this alone, so entrypoint.sh takes both.
+            - name: TETHER_TSF_BENCH_REPO
+              value: /home/agent/git/tsf-bench
+      volumes:
+        - name: tsf-bench-init-script
+          configMap:
+            name: agentbox-tsf-bench-init
+            defaultMode: 0444

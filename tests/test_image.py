@@ -331,6 +331,16 @@ class FederationShell(unittest.TestCase):
                 self.assertEqual(out, {})
                 self.assertIn("tetherd federation satellite off", logs[-1])
 
+    def test_hub_sessions_goes_with_the_satellite(self):
+        # tetherd exits on --hub-sessions without --hub-url, so a satellite with no hub secret would not start.
+        logs, out = self.federate(TETHER_HUB_URL="https://hub.example", TETHER_HUB_SECRET_FILE=f"{self.tmp}/mnt/nope",
+                                  TETHER_HUB_SESSIONS="true")
+        self.assertEqual(out, {})
+        self.assertIn("tetherd federation satellite off", logs[-1])
+        logs, out = self.federate(TETHER_HUB_URL="https://hub.example", TETHER_HUB_SESSIONS="true",
+                                  TETHER_HUB_SECRET_FILE=str(self.secret("hub", "d" * 64)))
+        self.assertEqual(out["TETHER_HUB_SESSIONS"], "true")
+
     def test_no_federation_settings_log_nothing(self):
         self.assertEqual(self.federate(), ([], {}))
 
@@ -430,6 +440,103 @@ class TsfShell(unittest.TestCase):
                                  TETHER_TSF_FORGE_TOKEN_FILE=f"{self.tmp}/mnt/nope")
         self.assertEqual(set(out), {"TETHER_TSF", "TETHER_INGRESS_SECRET_FILE", "TETHER_TSF_FORGE_URL"})
         self.assertIn("tetherd tsf pull requests off", logs[-1])
+
+    # -- runs from the hub (TETHER_TSF_FROM_HUB) ---------------------------------------------
+    HUB = {"TETHER_HUB_URL": "https://hub.example", "TETHER_HUB_SECRET_FILE": "/run/hub.secret", "TETHER_HUB_SESSIONS": "true"}
+
+    def from_hub(self, **env):
+        return self.run_tsf(**{"TETHER_TSF": "true", "TETHER_TSF_FROM_HUB": "true", **self.HUB, **env})
+
+    def checkout(self, origin):
+        repo = self.tmp / "git" / "n"
+        shutil.rmtree(repo, ignore_errors=True)
+        repo.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        if origin:
+            subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", origin], check=True)
+        return f"o/n={repo}"
+
+    def test_from_hub_needs_no_webhook_secret_and_no_classifier_key(self):
+        for name, env in (("none", {}),
+                          ("missing", {"TETHER_INGRESS_SECRET_FILE": f"{self.tmp}/mnt/nope", "TETHER_TSF_CLASSIFIER_URL": self.url,
+                                       "TETHER_TSF_CLASSIFIER_KEY_FILE": f"{self.tmp}/mnt/nope"}),
+                          ("there", {"TETHER_INGRESS_SECRET_FILE": str(self.ingress), "TETHER_TSF_CLASSIFIER_URL": self.url,
+                                     "TETHER_TSF_CLASSIFIER_KEY_FILE": str(self.key)})):
+            with self.subTest(name):
+                logs, out = self.from_hub(TETHER_TSF_BENCH_REPO="/r/bench", TETHER_TSF_MAX_RUNS="1", **env)
+                self.assertEqual(out, {**self.HUB, "TETHER_TSF": "true", "TETHER_TSF_FROM_HUB": "true",
+                                       "TETHER_TSF_BENCH_REPO": "/r/bench", "TETHER_TSF_MAX_RUNS": "1"})
+                self.assertEqual(logs, ["agentbox: tetherd tsf on (runs from the hub)"])
+                self.assertEqual(list(self.run_dir.iterdir()), [])  # no copy of a secret nobody reads
+
+    def test_from_hub_without_a_hub_turns_the_factory_off(self):
+        # tetherd exits on --tsf-from-hub without --tsf, --hub-url or --hub-sessions, and on --tsf-bench-repo
+        # without --tsf. federation_secrets has unset TETHER_HUB_URL when there is no usable hub secret.
+        for name, gone in (("no hub", {"TETHER_HUB_URL": "", "TETHER_HUB_SECRET_FILE": ""}),
+                           ("no sessions", {"TETHER_HUB_SESSIONS": "false"})):
+            with self.subTest(name):
+                logs, out = self.from_hub(TETHER_TSF_BENCH_REPO="/r/bench", TETHER_TSF_MAX_RUNS="1", **gone)
+                self.assertEqual({k: v for k, v in out.items() if k.startswith(("TETHER_TSF", "TETHER_INGRESS"))},
+                                 {"TETHER_TSF_MAX_RUNS": "1"})
+                self.assertEqual(len(logs), 1)
+                self.assertIn("tetherd tsf off: runs come from the hub", logs[0])
+
+    def test_no_hub_secret_takes_the_factory_down_with_the_satellite(self):
+        # The two functions in start_tetherd's order, as a box without its 1Password item runs them.
+        start = ENTRYPOINT.read_text().split("start_tetherd() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(start.index("\n  federation_secrets\n"), start.index("\n  tsf_secrets\n"))
+        script = 'source "$1" && federation_secrets && tsf_secrets && env | grep "^TETHER_" || true'
+        p = subprocess.run(["bash", "-c", script, "bash", str(ENTRYPOINT)], capture_output=True, text=True, timeout=30,
+                           env={"PATH": os.environ["PATH"], "HOME": str(self.tmp), "AGENTBOX_RUNTIME_DIR": str(self.run_dir),
+                                "TETHER_HMAC_SECRET_FILE": str(self.key), **self.HUB, "TETHER_TSF": "true",
+                                "TETHER_HUB_SECRET_FILE": f"{self.tmp}/mnt/nope", "TETHER_TSF_FROM_HUB": "true"})
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        self.assertIn("satellite off", p.stdout)
+        self.assertIn("tetherd tsf off: runs come from the hub", p.stdout)
+        for name in ("TETHER_TSF=", "TETHER_TSF_FROM_HUB=", "TETHER_HUB_URL="):
+            self.assertNotIn("\n" + name, p.stdout)
+
+    def test_from_hub_goes_when_the_factory_is_off(self):
+        # Setting TETHER_TSF to false is how a box is taken out; from-hub alone would stop tetherd.
+        for v in ("false", ""):
+            logs, out = self.from_hub(TETHER_TSF=v)
+            self.assertNotIn("TETHER_TSF_FROM_HUB", out)
+            self.assertEqual(logs, [])
+
+    def test_from_hub_false_is_as_without_it(self):
+        logs, out = self.from_hub(TETHER_TSF_FROM_HUB="false")
+        self.assertIn("tetherd tsf off: no webhook secret", logs[0])
+
+    def test_from_hub_keeps_the_forge_token_rule(self):
+        tok = self.tmp / "mnt" / "forge"
+        tok.write_text("t" * 40 + "\n")
+        tok.chmod(0o440)
+        logs, out = self.from_hub(TETHER_TSF_ALLOW_PR="1", TETHER_TSF_FORGE_TOKEN_FILE=str(tok))
+        self.assertEqual(out["TETHER_TSF_FORGE_TOKEN_FILE"], str(self.run_dir / "tsf-forge.token"))
+        self.assertEqual(stat.S_IMODE((self.run_dir / "tsf-forge.token").stat().st_mode), 0o600)
+        logs, out = self.from_hub(TETHER_TSF_ALLOW_PR="1", TETHER_TSF_FORGE_TOKEN_FILE=f"{self.tmp}/mnt/nope")
+        self.assertEqual(out["TETHER_TSF"], "true")
+        self.assertNotIn("TETHER_TSF_ALLOW_PR", out)
+        self.assertIn("tetherd tsf pull requests off", logs[-1])
+
+    def test_from_hub_says_when_a_checkout_is_missing_or_on_the_ssh_host(self):
+        for origin, word in (("https://git.apj.dev/o/n.git", None), ("ssh://git@git.apj.dev/o/n.git", None),
+                             ("ssh://git@git-ssh.apj.dev/o/n.git", "git-ssh.apj.dev"),
+                             ("git@git-ssh.apj.dev:o/n.git", "git-ssh.apj.dev")):
+            with self.subTest(origin):
+                logs, _ = self.from_hub(TETHER_TSF_REPOS=self.checkout(origin))
+                self.assertEqual(len(logs), 2 if word else 1, logs)
+                if word:
+                    self.assertIn(word, logs[1])
+                    self.assertIn("o/n", logs[1])
+        logs, out = self.from_hub(TETHER_TSF_REPOS=f"o/n={self.tmp}/git/nope")
+        self.assertEqual(len(logs), 2)
+        self.assertIn(f"no checkout at {self.tmp}/git/nope", logs[1])
+        self.assertEqual(out["TETHER_TSF"], "true")  # said, not turned off: the clone can be made while it runs
+
+    def test_the_settings_reach_tetherd_as_variables_only(self):
+        # A tetherd older than tether #801 ignores a variable it does not know and exits on a flag.
+        self.assertIn("\n  tetherd serve </dev/null &\n", ENTRYPOINT.read_text())
 
     def test_tsf_off_touches_nothing(self):
         for v in (None, "0", "false"):
