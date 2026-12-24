@@ -64,6 +64,12 @@ ARG KUSTOMIZE_VERSION=5.4.3
 ARG KUSTOMIZE_SHA256=3669470b454d865c8184d6bce78df05e977c9aea31c30df3c669317d43bcc7a7
 ARG CONFTEST_VERSION=0.56.0
 ARG CONFTEST_SHA256=620f41640d63bbde1646a108ce2816ba54c980466ceebb7e754dda2d508e8cd5
+# kubeconform (`make test`) and shellcheck (`make lint`), also from its tools.versions; each
+# sha256 is of the linux amd64 release archive (shellcheck's is a .tar.xz).
+ARG KUBECONFORM_VERSION=0.6.7
+ARG KUBECONFORM_SHA256=95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73
+ARG SHELLCHECK_VERSION=0.10.0
+ARG SHELLCHECK_SHA256=6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87
 # Temurin JDK 17, the JDK jarvis-voice's Android build uses (README §jarvis-voice tests; no
 # Android SDK). 17.0.21+9: 2026-10-22 (17.0.21.1+2 was under two weeks old at pinning time).
 # The sha256 is the release's .tar.gz.sha256.txt and the Adoptium API's checksum.
@@ -102,6 +108,12 @@ RUN curl -fsSLo go.tgz "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
  && curl -fsSLo conftest.tgz "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz" \
  && echo "${CONFTEST_SHA256}  conftest.tgz" | sha256sum -c - \
  && tar -xzf conftest.tgz -C /out/bin conftest \
+ && curl -fsSLo kubeconform.tgz "https://github.com/yannh/kubeconform/releases/download/v${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
+ && echo "${KUBECONFORM_SHA256}  kubeconform.tgz" | sha256sum -c - \
+ && tar -xzf kubeconform.tgz -C /out/bin kubeconform \
+ && curl -fsSLo shellcheck.txz "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" \
+ && echo "${SHELLCHECK_SHA256}  shellcheck.txz" | sha256sum -c - \
+ && tar -xJf shellcheck.txz -C /out/bin --strip-components=1 "shellcheck-v${SHELLCHECK_VERSION}/shellcheck" \
  && chmod 0755 /out/bin/* \
  && rm -rf /dl/*
 # The JDK's tag is jdk-<version> and its file name uses _ for the +. lib/src.zip (the JDK's
@@ -302,13 +314,14 @@ ARG PLAYWRIGHT_MCP_VERSION=0.0.84
 # ssl-cert (a postgresql-common dependency) generates a snakeoil key pair; it is deleted, like
 # the ssh host keys, and nothing here uses it (agentbox-pg runs without TLS on loopback).
 # python3-pytest is for jarvis-voice's `make lint`, which runs pytest on the system python3.
+# python3-fastapi is FastAPI on the system python3, for agents building or testing FastAPI apps.
 COPY --from=pgdg /out/apt.postgresql.org.gpg /usr/share/keyrings/apt.postgresql.org.gpg
 COPY --from=pgdg /out/pgdg.sources /etc/apt/sources.list.d/pgdg.sources
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       bash bsdextrautils ca-certificates chromium curl ffmpeg fonts-liberation fonts-noto-color-emoji \
       gh git imagemagick jq libatomic1 libssl3t64 make openssh-client openssh-server python3 python3-pip python3-venv python3-yaml ripgrep tmux util-linux \
-      postgresql-common postgresql-client-16 python3-pytest \
+      postgresql-common postgresql-client-16 python3-pytest python3-fastapi \
       xz-utils yt-dlp zlib1g \
  && rm -f /etc/ssh/ssh_host_* \
  && sed -ri 's/^#?\s*(create_main_cluster)\s*=.*$/\1 = false/' /etc/postgresql-common/createcluster.conf \
@@ -379,13 +392,14 @@ RUN chromium --version \
  && tetherd version \
  && fj version \
  && kubectl version --client \
- && kustomize version && conftest --version && yamllint --version \
+ && kustomize version && conftest --version && kubeconform -v && shellcheck --version && yamllint --version \
  && netbird version \
  && bun --version \
  && ffmpeg -version >/dev/null && magick -version >/dev/null && gh --version >/dev/null && yt-dlp --version \
  && uv --version && uvx --version && actionlint -version \
  && uv --no-cache python find 3.12 \
  && java -version \
+ && python3 -c 'import fastapi' \
  && pg_dump --version | grep -q '(PostgreSQL) 16\.' && pg_restore --version | grep -q '(PostgreSQL) 16\.' \
  && psql --version && /usr/lib/postgresql/16/bin/postgres --version \
  && python3 -m pytest --version \

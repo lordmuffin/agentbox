@@ -57,12 +57,12 @@ The pod has no display and no user namespaces, so Chromium always runs headless 
 
 ## homelab-gitops tests
 
-homelab-gitops' `make test` runs kustomize (render, validators) and conftest (policy-verify), and
-its `make lint` runs yamllint. All three are on PATH, so both targets work in a fresh checkout:
+homelab-gitops' `make test` runs kustomize (render, validators), conftest (policy-verify) and kubeconform, and
+its `make lint` runs yamllint and shellcheck. All five are on PATH, so both targets work in a fresh checkout:
 
 | What | Pin | Where |
 |---|---|---|
-| kustomize, conftest | homelab-gitops `tools.versions`, same sha256 (of the linux amd64 tarball) | `/usr/local/bin` |
+| kustomize, conftest, kubeconform, shellcheck | homelab-gitops `tools.versions`, same sha256 (of the linux amd64 tarball) | `/usr/local/bin` |
 | yamllint | homelab-gitops `requirements-dev.txt`, installed from the baked wheelhouse | `/opt/yamllint`, linked into `/usr/local/bin` |
 
 The `testenv` stage also bakes every tool in `tools.versions` and a wheelhouse for
@@ -88,6 +88,7 @@ browser CDN. The image carries:
 | PostgreSQL 16 server and client, from PGDG | `/usr/lib/postgresql/16/bin`, `pg_dump`/`pg_restore`/`psql` on PATH | the integration tests and `test_backup.py` |
 | Temurin JDK 17 (`JDK_VERSION`, sha256-checked) | `/opt/jdk-17` (`JAVA_HOME`, on PATH) | the Android build's JDK |
 | pytest for the system python3 (`python3-pytest`) | apt | `make lint`'s `scripts/lint` tests |
+| FastAPI for the system python3 (`python3-fastapi`) | apt | FastAPI apps; the pod has no PyPI |
 
 The cache is baked by the `jarvis-testenv` stage from jarvis-voice at `JARVIS_VOICE_REF` (a commit
 on its GitHub main) with the same `uv sync --frozen` its `make deps` runs, and the build

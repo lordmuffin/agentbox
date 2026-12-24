@@ -1484,7 +1484,12 @@ class HomelabGitopsTools(unittest.TestCase):
                      "conftest.tgz",
                      "open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/"
                      "conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz"),
+        "KUBECONFORM": ("0.6.7", "95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73",
+                        "kubeconform.tgz",
+                        "yannh/kubeconform/releases/download/v${KUBECONFORM_VERSION}/"
+                        "kubeconform-linux-amd64.tar.gz"),
     }
+    SHELLCHECK = ("0.10.0", "6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87")
     # homelab-gitops requirements-dev.txt.
     YAMLLINT_VERSION = "1.35.1"
 
@@ -1509,9 +1514,22 @@ class HomelabGitopsTools(unittest.TestCase):
             self.assertIn(unpack, runs, name)
             self.assertLess(runs.index(check), runs.index(unpack), name)
 
+    def test_shellcheck_matches_homelab_gitops_pin_and_is_checked_before_unpacking(self):
+        version, sha = self.SHELLCHECK
+        self.assertIn(f"ARG SHELLCHECK_VERSION={version}\n", self.text)
+        self.assertIn(f"ARG SHELLCHECK_SHA256={sha}\n", self.text)
+        runs = " ".join(a for i, a in stage("toolchains") if i == "RUN")
+        check = 'echo "${SHELLCHECK_SHA256}  shellcheck.txz" | sha256sum -c -'
+        unpack = "tar -xJf shellcheck.txz -C /out/bin --strip-components=1"
+        self.assertIn("koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/"
+                      "shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz", runs)
+        self.assertLess(runs.index(check), runs.index(unpack))
+
     def test_they_land_on_path_and_are_run_at_build(self):
         self.assertIn("kustomize version", self.final_runs)
         self.assertIn("conftest --version", self.final_runs)
+        self.assertIn("kubeconform -v", self.final_runs)
+        self.assertIn("shellcheck --version", self.final_runs)
         self.assertIn("yamllint --version", self.final_runs)
 
     def test_yamllint_is_pinned_and_installed_offline_from_the_baked_wheelhouse(self):
@@ -1572,6 +1590,10 @@ class PostgresImage(unittest.TestCase):
         self.assertIn("pg_restore --version | grep -q '(PostgreSQL) 16\\.'", self.final_runs)
         self.assertIn("/usr/lib/postgresql/16/bin/postgres --version", self.final_runs)
         self.assertIn("python3-pytest", self.final_runs)
+
+    def test_fastapi_is_installed_from_apt_and_import_checked_at_build(self):
+        self.assertIn("python3-fastapi", self.final_runs)
+        self.assertIn("python3 -c 'import fastapi'", self.final_runs)
 
 
 class BuildCache(unittest.TestCase):
