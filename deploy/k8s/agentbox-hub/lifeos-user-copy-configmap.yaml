@@ -1,7 +1,7 @@
 # The lifeos-user-copy init container's script (deploy/README.md §Andrew's LifeOS files).
 # agentbox-hub only: nothing about this copy is in the image, the entrypoint's defaults or base.
-# The git setup is that of base's hourly push of the same repository, turned round: this side
-# only reads. Tested by tests/deploy/test_lifeos_user_copy.py against throwaway repos.
+# The git setup is that of the hourly push (lifeos-user-push/), which runs beside the agent container
+# once this has ended; this side only reads. Tested by tests/deploy/test_lifeos_user_copy.py against throwaway repos.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -14,13 +14,19 @@ data:
     agent:x:1000:1000:agent:/home/agent:/bin/sh
   copy.sh: |
     #!/bin/sh
-    # Makes ~/.config/LIFEOS/USER a copy of lordmuffin/lifeos-user's main, once per pod start.
+    # Brings ~/.config/LIFEOS/USER together with lordmuffin/lifeos-user's main, once per pod start.
+    #
+    # THIS BOX OWNS THESE FILES, and the lifeos-user-push sidecar pushes them every hour. So a start
+    # only fast-forwards main. When this box and the repository have both moved, main stays as it is
+    # here, the other side is saved as branch hub-remote-<date>-<time>, and the push raises the alarm.
+    #
+    # THE FIRST START IS THE HAND-OVER: until then agentbox-0 was the owner, so main is reset to the
+    # repository, after local changes are committed to a branch hub-local-<date>-<time>. $MARK, a file
+    # outside the repository, says it happened. Until it exists the clone's push address goes nowhere,
+    # so the sidecar cannot push what this box had before (it alarms instead).
     #
     # Always exits 0: whatever goes wrong, the pod starts with the files it has. Nothing here
-    # is lost: a directory that is not our clone is moved aside, and local changes are
-    # committed to a branch hub-local-<date>-<time> before main is reset (agentbox-0 pushes
-    # hourly and LifeOS edits these files here, so a fast-forward would soon stop working).
-    # Never pushes. Logs counts and commit ids, never a file name or git's own output.
+    # is lost: a directory that is not a repository is moved aside. Never pushes. Logs counts and commit ids, never a file name or git's own output.
     set -u
     USER_DIR=${LIFEOS_USER_DIR:-/home/agent/.config/LIFEOS/USER}
     URL=${LIFEOS_USER_URL:-ssh://git@git-ssh.apj.dev/lordmuffin/lifeos-user.git}
@@ -29,15 +35,18 @@ data:
     RUNTIME_DIR=${RUNTIME_DIR:-/run/agentbox/lifeos-user-copy}
     # What the entrypoint wrote into CONFIG/settings.user.json: "<sha256 before> <sha256 after>".
     RECORD=${LIFEOS_OVERLAY_RECORD:-/home/agent/.local/state/agentbox/lifeos-install.overlay}
+    # There: this box owns the files. Delete it by hand to have the next start reset to the repository.
+    MARK=${LIFEOS_OWNER_MARK:-/home/agent/.local/state/agentbox/lifeos-user-owner}
     TIMEOUT=${LIFEOS_USER_TIMEOUT:-60}
     KEEP=20
-    NO_PUSH=disabled://agentbox-hub-never-pushes
+    NO_PUSH=disabled://agentbox-hub-not-the-owner-yet
     OVERLAY=CONFIG/settings.user.json
 
     log() { echo "lifeos-user-copy: $*"; }
     g() { git -C "$USER_DIR" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c commit.gpgSign=false -c gc.auto=0 "$@"; }
     quiet() { "$@" >/dev/null 2>&1; }
     sha() { sha256sum | cut -d' ' -f1; }
+    owner() { [ -f "$MARK" ]; }
 
     # The clone's whole config, written over whatever is there: agents here can edit it, and a
     # filter or an insteadOf in it would run in this container, beside the key.
@@ -50,12 +59,13 @@ data:
     	logallrefupdates = true
     [remote "origin"]
     	url = $URL
-    	pushurl = $NO_PUSH
     	fetch = +refs/heads/main:refs/remotes/origin/main
     [branch "main"]
     	remote = origin
     	merge = refs/heads/main
     CONFIG
+      # shellcheck disable=SC2181  # the here-document's result
+      [ $? = 0 ] && { owner || printf '[remote "origin"]\n\tpushurl = %s\n' "$NO_PUSH" >>"$1"; }
     }
 
     # The network step: its output goes to a file in memory, and only a known cause is logged.
@@ -69,31 +79,34 @@ data:
       return 1
     }
 
+    is_a_repository() {
+      [ ! -L "$USER_DIR" ] && [ -d "$USER_DIR/.git" ] && quiet g rev-parse -q --verify 'HEAD^{commit}'
+    }
+    # Once this box is the owner any repository here is its work, whatever its remote says.
     is_our_clone() {
-      [ ! -L "$USER_DIR" ] && [ -d "$USER_DIR/.git" ] &&
-        [ "$(git config --file "$USER_DIR/.git/config" --get remote.origin.url 2>/dev/null)" = "$URL" ] &&
-        quiet g rev-parse -q --verify 'HEAD^{commit}'
+      is_a_repository && { owner ||
+        [ "$(git config --file "$USER_DIR/.git/config" --get remote.origin.url 2>/dev/null)" = "$URL" ]; }
     }
 
-    first_copy() {
+    first_copy() {   # 1: no copy made
       parent=$(dirname "$USER_DIR")
-      mkdir -p "$parent" || { log "FAIL: cannot create the directory; nothing copied"; return; }
+      mkdir -p "$parent" || { log "FAIL: cannot create the directory; nothing copied"; return 1; }
       rm -rf "$parent"/.USER-copy.*   # a clone cut off on an earlier start
       new=$parent/.USER-copy.$$
       if ! net git clone -q --no-tags --single-branch -b main "$URL" "$new" ||
          ! our_config "$new/.git/config"; then
         rm -rf "$new"
-        log "FAIL: could not clone (${why:-config}); nothing changed"; return
+        log "FAIL: could not clone (${why:-config}); nothing changed"; return 1
       fi
       if [ -e "$USER_DIR" ] || [ -L "$USER_DIR" ]; then
         aside=$USER_DIR.before-copy-$STAMP
         if [ -e "$aside" ] || ! mv "$USER_DIR" "$aside"; then
           rm -rf "$new"
-          log "FAIL: could not move the old directory aside; nothing changed"; return
+          log "FAIL: could not move the old directory aside; nothing changed"; return 1
         fi
         log "what was there is now $(basename "$aside")"
       fi
-      mv "$new" "$USER_DIR" || { log "FAIL: could not put the clone in place; it is retried on the next start"; return; }
+      mv "$new" "$USER_DIR" || { log "FAIL: could not put the clone in place; it is retried on the next start"; return 1; }
       log "cloned $(g rev-parse --short HEAD), $(g ls-files | wc -l | tr -d ' ') files"
     }
 
@@ -107,10 +120,19 @@ data:
       [ "$before" = "$committed" ] && [ "$after" = "$(sha <"$USER_DIR/$OVERLAY")" ]
     }
 
-    refresh() {   # 1: nothing changed
-      if ! net git -C "$USER_DIR" -c core.hooksPath=/dev/null -c gc.auto=0 fetch -q --no-tags --no-write-fetch-head origin; then
-        log "FAIL: could not fetch ($why); nothing changed, still at $(g rev-parse --short HEAD)"; return 1
-      fi
+    fetch() {
+      net git -C "$USER_DIR" -c core.hooksPath=/dev/null -c gc.auto=0 fetch -q --no-tags --no-write-fetch-head origin && return
+      log "FAIL: could not fetch ($why); nothing changed, still at $(g rev-parse --short HEAD)"; return 1
+    }
+
+    keep_the_newest() {   # <branch prefix>
+      g for-each-ref --sort=-refname --format='%(refname)' "refs/heads/$1-*" | tail -n "+$((KEEP + 1))" |
+        while IFS= read -r ref; do quiet g update-ref -d "$ref"; done
+    }
+
+    # The first start: main becomes the repository's, as on every start before the hand-over.
+    refresh() {   # fails unless main is at the repository's main
+      fetch || return 1
       if ! new=$(g rev-parse refs/remotes/origin/main) || ! old_tree=$(g rev-parse 'HEAD^{tree}'); then
         log "FAIL: cannot read the clone; nothing changed"; return 1
       fi
@@ -153,11 +175,46 @@ data:
       unset GIT_INDEX_FILE
       quiet g rebase --quit
       if ! quiet g symbolic-ref HEAD refs/heads/main || ! quiet g reset -q --hard "$new"; then
-        log "FAIL: could not reset main to $(g rev-parse --short "$new"); the next start tries again"; return
+        log "FAIL: could not reset main to $(g rev-parse --short "$new"); the next start tries again"; return 1
       fi
-      g for-each-ref --sort=-refname --format='%(refname)' 'refs/heads/hub-local-*' | tail -n "+$((KEEP + 1))" |
-        while IFS= read -r ref; do quiet g update-ref -d "$ref"; done
+      keep_the_newest hub-local
       log "at $(g rev-parse --short HEAD), $(g ls-files | wc -l | tr -d ' ') files"
+    }
+
+    # Only after main is the repository's. The mark first: without it the push address stays off.
+    hand_over() {
+      if ! mkdir -p "$(dirname "$MARK")" || ! quiet g rev-parse HEAD ||
+         ! echo "$(g rev-parse HEAD) $STAMP" >"$RUNTIME_DIR/mark" || ! quiet cp "$RUNTIME_DIR/mark" "$MARK" || ! owner; then
+        log "FAIL: could not write $MARK; not handed over, nothing is pushed, the next start tries again"; return
+      fi
+      our_config "$USER_DIR/.git/config" || log "FAIL: cannot write to the clone; nothing is pushed until the next start"
+      log "handed over at $(g rev-parse --short HEAD): agentbox-hub owns these files from now on and pushes them every hour"
+    }
+
+    # Every later start. Nothing here is reset, moved or committed.
+    catch_up() {
+      # No other process has this volume yet, so a lock is a killed one's. Left there, it would make the
+      # hourly push skip every round without an alarm.
+      rm -f "$USER_DIR/.git/index.lock"
+      fetch || return
+      if [ "$(g symbolic-ref -q HEAD)" != refs/heads/main ]; then
+        log "WARNING: main is not checked out here; nothing changed, and the hourly push raises an alarm until it is"; return
+      fi
+      new=$(g rev-parse refs/remotes/origin/main) || { log "FAIL: cannot read the clone; nothing changed"; return; }
+      if quiet g merge-base --is-ancestor "$new" HEAD; then
+        log "at $(g rev-parse --short HEAD), $(g rev-list --count "$new..HEAD") commit(s) here for the hourly push"; return
+      fi
+      # Refused by git, with nothing touched, when it would overwrite a file changed here (ignored ones too).
+      if quiet g merge-base --is-ancestor HEAD "$new" && quiet g merge -q --ff-only --no-overwrite-ignore "$new"; then
+        log "at $(g rev-parse --short HEAD) (fast-forward), $(g ls-files | wc -l | tr -d ' ') files"; return
+      fi
+      branch=$(g for-each-ref --points-at "$new" --format='%(refname:short)' 'refs/heads/hub-remote-*' | head -n 1)
+      if [ -z "$branch" ]; then
+        branch=hub-remote-$STAMP
+        quiet g update-ref "refs/heads/$branch" "$new" "" || branch="origin/main (no branch could be made)"
+        keep_the_newest hub-remote
+      fi
+      log "WARNING: this box and the repository have both changed. main stays as it is here, the repository's side is $branch; the hourly push is refused and raises an alarm until someone merges it"
     }
 
     main() {
@@ -180,11 +237,11 @@ data:
       STAMP=$(date +%Y%m%d-%H%M%S)
       why=""
       if is_our_clone; then
-        cp "$USER_DIR/.git/config" "$RUNTIME_DIR/config" && our_config "$USER_DIR/.git/config" ||
-          { log "FAIL: cannot write to the clone; nothing changed"; return; }
-        refresh || cp "$RUNTIME_DIR/config" "$USER_DIR/.git/config"
-      else
-        first_copy
+        # Kept when the rest fails: before the hand-over it is what holds the push back.
+        if ! our_config "$USER_DIR/.git/config"; then log "FAIL: cannot write to the clone; nothing changed"; return; fi
+        if owner; then catch_up; elif refresh; then hand_over; fi
+      elif first_copy; then
+        owner || hand_over
       fi
       # LIFEOS/MEMORY links here; the backup leaves most of it out, so it can be missing.
       if is_our_clone; then mkdir -p "$USER_DIR/MEMORY"; fi

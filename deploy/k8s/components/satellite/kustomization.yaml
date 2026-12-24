@@ -52,7 +52,7 @@ patches:
       kind: OnePasswordItem
       metadata:
         name: agentbox-tether-satellite-andrew-gamingpc
-  # The LifeOS backup push, the lab litellm-proxy key and the prod NetBird join are Andrew's
+  # The LifeOS backup push (../../agentbox-hub alone puts it back), the lab litellm-proxy key and the prod NetBird join are Andrew's
   # own, not for a satellite other people's agents run in.
   - patch: |-
       $patch: delete

@@ -25,8 +25,10 @@ kind: Kustomization
 #   satellite.yaml the satellite's name, and the pod's side of Andrew's LifeOS files
 #   cache-pvc.yaml the Go and npm caches on a claim, so saved builds survive a restart
 #   the patches below: every 1Password item is its OWN item, prefixed agentbox-hub-
-#                  (one exception, onepassworditem-lifeos-user-readonly.yaml)
-#   lifeos-user-copy-configmap.yaml  ANDREW'S PERSONAL LifeOS files, copied in at each start.
+#                  (two exceptions, both for the files below: the read-only key and the write key
+#                  that moves here from agentbox-0)
+#   lifeos-user-copy-configmap.yaml, lifeos-user-push/  ANDREW'S PERSONAL LifeOS files. This box owns
+#                  them: brought up to date at each start, backed up every hour.
 #                  Take them out before anyone else gets access (deploy/README.md §Hub instance)
 # No kubectl-readonly and no alerts components. The image is the live channel's, like
 # k3s2's live overlay.
@@ -40,6 +42,7 @@ resources:
 components:
   - ../components/satellite
   - ../components/image-live
+  - lifeos-user-push
 patches:
   - path: satellite.yaml
     target:
@@ -55,8 +58,9 @@ patches:
       name: agentbox
   # The 1Password items. The Secret names stay as in base (they are per namespace); only
   # the item each one reads changes, so no item is shared with the live instance. The
-  # litellm, netbird, vapid, app-session, seal, ingress, satellite-andrew-gamingpc and
-  # lifeos-push items are not here at all (../components/satellite deletes them).
+  # litellm, netbird, vapid, app-session, seal, ingress and satellite-andrew-gamingpc
+  # items are not here at all (../components/satellite deletes them), and lifeos-user-push/ puts
+  # agentbox-0's push item back.
   - target: {group: onepassword.com, version: v1, kind: OnePasswordItem, name: agentbox-tether-hmac}
     patch: |-
       - {op: replace, path: /spec/itemPath, value: vaults/HomeLab/items/agentbox-hub-tether-hmac}

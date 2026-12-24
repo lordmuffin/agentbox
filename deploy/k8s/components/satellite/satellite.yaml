@@ -49,8 +49,8 @@ spec:
               value: "off"
             # Only LifeOS's BACKGROUND JOBS (dashboard, activity capture, nightly model calls).
             # LifeOS itself is installed here, as on every agentbox (entrypoint.sh
-            # install_lifeos), and every session has it. The jobs stay on agentbox-0 alone, so
-            # they neither run twice on one Claude login nor load a 4 CPU pod.
+            # install_lifeos), and every session has it. The jobs stay off on every
+            # satellite (Andrew, 2026-12-23): agentbox-0 alone runs them, and they stop with it.
             - name: AGENTBOX_LIFEOS
               value: "off"
             # --- on here -----------------------------------------------------------

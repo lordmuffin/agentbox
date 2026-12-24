@@ -1,0 +1,11 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+# The two objects of the hourly backup push of Andrew's LifeOS files, for ../ (agentbox-hub) alone. The
+# sidecar itself is in ../satellite.yaml, after the copy it depends on.
+#
+# A component, not two lines under ../kustomization.yaml's resources, because ../../base has objects of
+# the same names, which ../../components/satellite takes out for every box: a component listed after that
+# one can put them back, a resource would collide.
+resources:
+  - configmap.yaml
+  - onepassworditem.yaml

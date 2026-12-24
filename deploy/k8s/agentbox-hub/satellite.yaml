@@ -21,8 +21,9 @@ spec:
   template:
     spec:
       initContainers:
-        # Andrew's personal LifeOS files, read from their backup repository before the agent
-        # container starts (lifeos-user-copy-configmap.yaml; deploy/README.md §Hub instance).
+        # Andrew's personal LifeOS files, which this box owns, brought together with their backup
+        # repository before the agent container starts (lifeos-user-copy-configmap.yaml;
+        # deploy/README.md §Hub instance).
         # A plain init container: it ends, always with exit 0, within about a minute.
         - name: lifeos-user-copy
           image: alpine/git:v2.54.0
@@ -65,6 +66,48 @@ spec:
             - name: git-ssh-known-hosts
               mountPath: /run/secrets/agentbox/git-ssh-known-hosts
               readOnly: true
+        # The hourly backup of the same files (lifeos-user-push/; homelab-gitops
+        # docs/lifeos-user-backup.md §The push), moved here from agentbox-0. A native sidecar: it runs
+        # beside the agent container for the pod's whole life. AFTER the copy, always: the first copy is
+        # the hand-over, and until that has worked the clone's push address goes nowhere.
+        - name: lifeos-user-push
+          image: alpine/git:v2.54.0
+          restartPolicy: Always
+          command: ["/bin/sh", "/opt/lifeos-user-push/push.sh", "loop"]
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: home
+              mountPath: /home/agent
+            - name: runtime
+              mountPath: /run/agentbox
+            - name: lifeos-user-push-script
+              mountPath: /opt/lifeos-user-push
+              readOnly: true
+            # alpine/git has no passwd entry for uid 1000 and ssh refuses to run without one.
+            - name: lifeos-user-push-script
+              mountPath: /etc/passwd
+              subPath: passwd
+              readOnly: true
+            - name: lifeos-user-push-key
+              mountPath: /run/secrets/agentbox/lifeos-user-push
+              readOnly: true
+            - name: git-ssh-known-hosts
+              mountPath: /run/secrets/agentbox/git-ssh-known-hosts
+              readOnly: true
       containers:
         - name: agentbox
           env:
@@ -82,4 +125,17 @@ spec:
         - name: lifeos-user-copy-script
           configMap:
             name: agentbox-lifeos-user-copy
+            defaultMode: 0444
+        # The write key. Only the sidecar mounts it.
+        - name: lifeos-user-push-key
+          secret:
+            secretName: agentbox-lifeos-user-push
+            defaultMode: 0400
+            optional: true
+            items:
+              - key: private-key
+                path: key
+        - name: lifeos-user-push-script
+          configMap:
+            name: agentbox-lifeos-user-push
             defaultMode: 0444

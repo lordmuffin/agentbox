@@ -13,64 +13,79 @@ metadata:
 ---
 apiVersion: v1
 data:
-  copy.sh: "#!/bin/sh\n# Makes ~/.config/LIFEOS/USER a copy of lordmuffin/lifeos-user's
-    main, once per pod start.\n#\n# Always exits 0: whatever goes wrong, the pod starts
-    with the files it has. Nothing here\n# is lost: a directory that is not our clone
-    is moved aside, and local changes are\n# committed to a branch hub-local-<date>-<time>
-    before main is reset (agentbox-0 pushes\n# hourly and LifeOS edits these files
-    here, so a fast-forward would soon stop working).\n# Never pushes. Logs counts
-    and commit ids, never a file name or git's own output.\nset -u\nUSER_DIR=${LIFEOS_USER_DIR:-/home/agent/.config/LIFEOS/USER}\nURL=${LIFEOS_USER_URL:-ssh://git@git-ssh.apj.dev/lordmuffin/lifeos-user.git}\nKEY_FILE=${KEY_FILE:-/run/secrets/agentbox/lifeos-user-readonly/key}\nKNOWN_HOSTS=${KNOWN_HOSTS:-/run/secrets/agentbox/git-ssh-known-hosts/known_hosts}\nRUNTIME_DIR=${RUNTIME_DIR:-/run/agentbox/lifeos-user-copy}\n#
+  copy.sh: "#!/bin/sh\n# Brings ~/.config/LIFEOS/USER together with lordmuffin/lifeos-user's
+    main, once per pod start.\n#\n# THIS BOX OWNS THESE FILES, and the lifeos-user-push
+    sidecar pushes them every hour. So a start\n# only fast-forwards main. When this
+    box and the repository have both moved, main stays as it is\n# here, the other
+    side is saved as branch hub-remote-<date>-<time>, and the push raises the alarm.\n#\n#
+    THE FIRST START IS THE HAND-OVER: until then agentbox-0 was the owner, so main
+    is reset to the\n# repository, after local changes are committed to a branch hub-local-<date>-<time>.
+    $MARK, a file\n# outside the repository, says it happened. Until it exists the
+    clone's push address goes nowhere,\n# so the sidecar cannot push what this box
+    had before (it alarms instead).\n#\n# Always exits 0: whatever goes wrong, the
+    pod starts with the files it has. Nothing here\n# is lost: a directory that is
+    not a repository is moved aside. Never pushes. Logs counts and commit ids, never
+    a file name or git's own output.\nset -u\nUSER_DIR=${LIFEOS_USER_DIR:-/home/agent/.config/LIFEOS/USER}\nURL=${LIFEOS_USER_URL:-ssh://git@git-ssh.apj.dev/lordmuffin/lifeos-user.git}\nKEY_FILE=${KEY_FILE:-/run/secrets/agentbox/lifeos-user-readonly/key}\nKNOWN_HOSTS=${KNOWN_HOSTS:-/run/secrets/agentbox/git-ssh-known-hosts/known_hosts}\nRUNTIME_DIR=${RUNTIME_DIR:-/run/agentbox/lifeos-user-copy}\n#
     What the entrypoint wrote into CONFIG/settings.user.json: \"<sha256 before> <sha256
-    after>\".\nRECORD=${LIFEOS_OVERLAY_RECORD:-/home/agent/.local/state/agentbox/lifeos-install.overlay}\nTIMEOUT=${LIFEOS_USER_TIMEOUT:-60}\nKEEP=20\nNO_PUSH=disabled://agentbox-hub-never-pushes\nOVERLAY=CONFIG/settings.user.json\n\nlog()
+    after>\".\nRECORD=${LIFEOS_OVERLAY_RECORD:-/home/agent/.local/state/agentbox/lifeos-install.overlay}\n#
+    There: this box owns the files. Delete it by hand to have the next start reset
+    to the repository.\nMARK=${LIFEOS_OWNER_MARK:-/home/agent/.local/state/agentbox/lifeos-user-owner}\nTIMEOUT=${LIFEOS_USER_TIMEOUT:-60}\nKEEP=20\nNO_PUSH=disabled://agentbox-hub-not-the-owner-yet\nOVERLAY=CONFIG/settings.user.json\n\nlog()
     { echo \"lifeos-user-copy: $*\"; }\ng() { git -C \"$USER_DIR\" -c core.hooksPath=/dev/null
     -c core.fsmonitor=false -c commit.gpgSign=false -c gc.auto=0 \"$@\"; }\nquiet()
-    { \"$@\" >/dev/null 2>&1; }\nsha() { sha256sum | cut -d' ' -f1; }\n\n# The clone's
-    whole config, written over whatever is there: agents here can edit it, and a\n#
-    filter or an insteadOf in it would run in this container, beside the key.\nour_config()
-    {   # <config file>\n  cat >\"$1\" <<CONFIG\n[core]\n\trepositoryformatversion
+    { \"$@\" >/dev/null 2>&1; }\nsha() { sha256sum | cut -d' ' -f1; }\nowner() { [
+    -f \"$MARK\" ]; }\n\n# The clone's whole config, written over whatever is there:
+    agents here can edit it, and a\n# filter or an insteadOf in it would run in this
+    container, beside the key.\nour_config() {   # <config file>\n  cat >\"$1\" <<CONFIG\n[core]\n\trepositoryformatversion
     = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n[remote \"origin\"]\n\turl
-    = $URL\n\tpushurl = $NO_PUSH\n\tfetch = +refs/heads/main:refs/remotes/origin/main\n[branch
-    \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\nCONFIG\n}\n\n# The network
-    step: its output goes to a file in memory, and only a known cause is logged.\nnet()
-    {\n  timeout -k 5 \"$TIMEOUT\" \"$@\" >\"$RUNTIME_DIR/out\" 2>&1 && return 0\n
-    \ rc=$?\n  why=\"git exit $rc\"\n  case $rc in 124|137|143) why=\"no answer in
-    ${TIMEOUT}s\" ;; esac\n  if grep -q 'Permission denied' \"$RUNTIME_DIR/out\";
-    then why=\"the key was refused\"; fi\n  if grep -q 'Host key verification failed'
-    \"$RUNTIME_DIR/out\"; then why=\"host key not the pinned one\"; fi\n  return 1\n}\n\nis_our_clone()
-    {\n  [ ! -L \"$USER_DIR\" ] && [ -d \"$USER_DIR/.git\" ] &&\n    [ \"$(git config
+    = $URL\n\tfetch = +refs/heads/main:refs/remotes/origin/main\n[branch \"main\"]\n\tremote
+    = origin\n\tmerge = refs/heads/main\nCONFIG\n  # shellcheck disable=SC2181  #
+    the here-document's result\n  [ $? = 0 ] && { owner || printf '[remote \"origin\"]\\n\\tpushurl
+    = %s\\n' \"$NO_PUSH\" >>\"$1\"; }\n}\n\n# The network step: its output goes to
+    a file in memory, and only a known cause is logged.\nnet() {\n  timeout -k 5 \"$TIMEOUT\"
+    \"$@\" >\"$RUNTIME_DIR/out\" 2>&1 && return 0\n  rc=$?\n  why=\"git exit $rc\"\n
+    \ case $rc in 124|137|143) why=\"no answer in ${TIMEOUT}s\" ;; esac\n  if grep
+    -q 'Permission denied' \"$RUNTIME_DIR/out\"; then why=\"the key was refused\";
+    fi\n  if grep -q 'Host key verification failed' \"$RUNTIME_DIR/out\"; then why=\"host
+    key not the pinned one\"; fi\n  return 1\n}\n\nis_a_repository() {\n  [ ! -L \"$USER_DIR\"
+    ] && [ -d \"$USER_DIR/.git\" ] && quiet g rev-parse -q --verify 'HEAD^{commit}'\n}\n#
+    Once this box is the owner any repository here is its work, whatever its remote
+    says.\nis_our_clone() {\n  is_a_repository && { owner ||\n    [ \"$(git config
     --file \"$USER_DIR/.git/config\" --get remote.origin.url 2>/dev/null)\" = \"$URL\"
-    ] &&\n    quiet g rev-parse -q --verify 'HEAD^{commit}'\n}\n\nfirst_copy() {\n
-    \ parent=$(dirname \"$USER_DIR\")\n  mkdir -p \"$parent\" || { log \"FAIL: cannot
-    create the directory; nothing copied\"; return; }\n  rm -rf \"$parent\"/.USER-copy.*
-    \  # a clone cut off on an earlier start\n  new=$parent/.USER-copy.$$\n  if !
-    net git clone -q --no-tags --single-branch -b main \"$URL\" \"$new\" ||\n     !
-    our_config \"$new/.git/config\"; then\n    rm -rf \"$new\"\n    log \"FAIL: could
-    not clone (${why:-config}); nothing changed\"; return\n  fi\n  if [ -e \"$USER_DIR\"
-    ] || [ -L \"$USER_DIR\" ]; then\n    aside=$USER_DIR.before-copy-$STAMP\n    if
-    [ -e \"$aside\" ] || ! mv \"$USER_DIR\" \"$aside\"; then\n      rm -rf \"$new\"\n
-    \     log \"FAIL: could not move the old directory aside; nothing changed\"; return\n
-    \   fi\n    log \"what was there is now $(basename \"$aside\")\"\n  fi\n  mv \"$new\"
-    \"$USER_DIR\" || { log \"FAIL: could not put the clone in place; it is retried
-    on the next start\"; return; }\n  log \"cloned $(g rev-parse --short HEAD), $(g
-    ls-files | wc -l | tr -d ' ') files\"\n}\n\n# True when all that differs from
-    HEAD is what the entrypoint itself wrote on top of it.\nonly_the_entrypoints_edit()
+    ]; }\n}\n\nfirst_copy() {   # 1: no copy made\n  parent=$(dirname \"$USER_DIR\")\n
+    \ mkdir -p \"$parent\" || { log \"FAIL: cannot create the directory; nothing copied\";
+    return 1; }\n  rm -rf \"$parent\"/.USER-copy.*   # a clone cut off on an earlier
+    start\n  new=$parent/.USER-copy.$$\n  if ! net git clone -q --no-tags --single-branch
+    -b main \"$URL\" \"$new\" ||\n     ! our_config \"$new/.git/config\"; then\n    rm
+    -rf \"$new\"\n    log \"FAIL: could not clone (${why:-config}); nothing changed\";
+    return 1\n  fi\n  if [ -e \"$USER_DIR\" ] || [ -L \"$USER_DIR\" ]; then\n    aside=$USER_DIR.before-copy-$STAMP\n
+    \   if [ -e \"$aside\" ] || ! mv \"$USER_DIR\" \"$aside\"; then\n      rm -rf
+    \"$new\"\n      log \"FAIL: could not move the old directory aside; nothing changed\";
+    return 1\n    fi\n    log \"what was there is now $(basename \"$aside\")\"\n  fi\n
+    \ mv \"$new\" \"$USER_DIR\" || { log \"FAIL: could not put the clone in place;
+    it is retried on the next start\"; return 1; }\n  log \"cloned $(g rev-parse --short
+    HEAD), $(g ls-files | wc -l | tr -d ' ') files\"\n}\n\n# True when all that differs
+    from HEAD is what the entrypoint itself wrote on top of it.\nonly_the_entrypoints_edit()
     {   # <HEAD's tree> <the work tree's tree>\n  [ \"$(g diff-tree -r --no-renames
     --name-only \"$1\" \"$2\")\" = \"$OVERLAY\" ] || return 1\n  [ -r \"$RECORD\"
     ] && [ -f \"$USER_DIR/$OVERLAY\" ] || return 1\n  read -r before after <\"$RECORD\"
     || return 1\n  committed=absent\n  if quiet g cat-file -e \"$1:$OVERLAY\"; then
     committed=$(g cat-file blob \"$1:$OVERLAY\" | sha); fi\n  [ \"$before\" = \"$committed\"
-    ] && [ \"$after\" = \"$(sha <\"$USER_DIR/$OVERLAY\")\" ]\n}\n\nrefresh() {   #
-    1: nothing changed\n  if ! net git -C \"$USER_DIR\" -c core.hooksPath=/dev/null
-    -c gc.auto=0 fetch -q --no-tags --no-write-fetch-head origin; then\n    log \"FAIL:
-    could not fetch ($why); nothing changed, still at $(g rev-parse --short HEAD)\";
-    return 1\n  fi\n  if ! new=$(g rev-parse refs/remotes/origin/main) || ! old_tree=$(g
-    rev-parse 'HEAD^{tree}'); then\n    log \"FAIL: cannot read the clone; nothing
-    changed\"; return 1\n  fi\n\n  # The work tree as a commit, built in an index
-    of our own: until the branch exists,\n  # neither the files, the clone's index
-    nor its main have moved.\n  export GIT_INDEX_FILE=\"$RUNTIME_DIR/index\"\n  if
-    ! quiet g read-tree HEAD || ! quiet g add -A; then\n    log \"FAIL: could not
-    read the local changes; nothing changed\"; return 1\n  fi\n  # Files ignored here
-    that main now has: the reset would overwrite them.\n  g diff-tree -r --no-renames
+    ] && [ \"$after\" = \"$(sha <\"$USER_DIR/$OVERLAY\")\" ]\n}\n\nfetch() {\n  net
+    git -C \"$USER_DIR\" -c core.hooksPath=/dev/null -c gc.auto=0 fetch -q --no-tags
+    --no-write-fetch-head origin && return\n  log \"FAIL: could not fetch ($why);
+    nothing changed, still at $(g rev-parse --short HEAD)\"; return 1\n}\n\nkeep_the_newest()
+    {   # <branch prefix>\n  g for-each-ref --sort=-refname --format='%(refname)'
+    \"refs/heads/$1-*\" | tail -n \"+$((KEEP + 1))\" |\n    while IFS= read -r ref;
+    do quiet g update-ref -d \"$ref\"; done\n}\n\n# The first start: main becomes
+    the repository's, as on every start before the hand-over.\nrefresh() {   # fails
+    unless main is at the repository's main\n  fetch || return 1\n  if ! new=$(g rev-parse
+    refs/remotes/origin/main) || ! old_tree=$(g rev-parse 'HEAD^{tree}'); then\n    log
+    \"FAIL: cannot read the clone; nothing changed\"; return 1\n  fi\n\n  # The work
+    tree as a commit, built in an index of our own: until the branch exists,\n  #
+    neither the files, the clone's index nor its main have moved.\n  export GIT_INDEX_FILE=\"$RUNTIME_DIR/index\"\n
+    \ if ! quiet g read-tree HEAD || ! quiet g add -A; then\n    log \"FAIL: could
+    not read the local changes; nothing changed\"; return 1\n  fi\n  # Files ignored
+    here that main now has: the reset would overwrite them.\n  g diff-tree -r --no-renames
     --diff-filter=A -z --name-only \"$old_tree\" \"$new\" | tr '\\0' '\\n' |\n    while
     IFS= read -r f; do\n      if [ -f \"$USER_DIR/$f\" ]; then quiet g --literal-pathspecs
     add -f -- \"$f\" || exit 1; fi\n    done || { log \"FAIL: could not read the local
@@ -94,28 +109,55 @@ data:
     \ unset GIT_INDEX_FILE\n  quiet g rebase --quit\n  if ! quiet g symbolic-ref HEAD
     refs/heads/main || ! quiet g reset -q --hard \"$new\"; then\n    log \"FAIL: could
     not reset main to $(g rev-parse --short \"$new\"); the next start tries again\";
-    return\n  fi\n  g for-each-ref --sort=-refname --format='%(refname)' 'refs/heads/hub-local-*'
-    | tail -n \"+$((KEEP + 1))\" |\n    while IFS= read -r ref; do quiet g update-ref
-    -d \"$ref\"; done\n  log \"at $(g rev-parse --short HEAD), $(g ls-files | wc -l
-    | tr -d ' ') files\"\n}\n\nmain() {\n  if [ \"${LIFEOS_USER_COPY:-}\" != on ];
-    then log \"off (LIFEOS_USER_COPY is not \\\"on\\\"); nothing touched\"; return;
-    fi\n  if [ ! -s \"$KEY_FILE\" ]; then\n    log \"no key at $KEY_FILE (1Password
-    item lifeos-user-readonly-deploy-key); nothing touched\"; return\n  fi\n  umask
-    077\n  # In memory, and gone when this ends: the key is never on the home volume.\n
-    \ trap 'rm -rf \"$RUNTIME_DIR\"' EXIT\n  trap 'exit 1' TERM INT\n  if ! mkdir
-    -p \"$RUNTIME_DIR\" || ! cp \"$KEY_FILE\" \"$RUNTIME_DIR/id\" || ! chmod 600 \"$RUNTIME_DIR/id\";
-    then\n    log \"FAIL: could not copy the key to memory; nothing touched\"; return\n
-    \ fi\n  export HOME=\"$RUNTIME_DIR\" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-    GIT_TERMINAL_PROMPT=0\n  export GIT_SSH_COMMAND=\"ssh -i $RUNTIME_DIR/id -o IdentitiesOnly=yes
-    \\\n-o UserKnownHostsFile=$KNOWN_HOSTS -o StrictHostKeyChecking=yes -o BatchMode=yes
-    -o ConnectTimeout=15 -o ConnectionAttempts=3\"\n  export GIT_AUTHOR_NAME=lifeos-user-copy
-    GIT_AUTHOR_EMAIL=lifeos-user-copy@agentbox-hub.invalid\n  export GIT_COMMITTER_NAME=lifeos-user-copy
-    GIT_COMMITTER_EMAIL=lifeos-user-copy@agentbox-hub.invalid\n  STAMP=$(date +%Y%m%d-%H%M%S)\n
-    \ why=\"\"\n  if is_our_clone; then\n    cp \"$USER_DIR/.git/config\" \"$RUNTIME_DIR/config\"
-    && our_config \"$USER_DIR/.git/config\" ||\n      { log \"FAIL: cannot write to
-    the clone; nothing changed\"; return; }\n    refresh || cp \"$RUNTIME_DIR/config\"
-    \"$USER_DIR/.git/config\"\n  else\n    first_copy\n  fi\n  # LIFEOS/MEMORY links
-    here; the backup leaves most of it out, so it can be missing.\n  if is_our_clone;
+    return 1\n  fi\n  keep_the_newest hub-local\n  log \"at $(g rev-parse --short
+    HEAD), $(g ls-files | wc -l | tr -d ' ') files\"\n}\n\n# Only after main is the
+    repository's. The mark first: without it the push address stays off.\nhand_over()
+    {\n  if ! mkdir -p \"$(dirname \"$MARK\")\" || ! quiet g rev-parse HEAD ||\n     !
+    echo \"$(g rev-parse HEAD) $STAMP\" >\"$RUNTIME_DIR/mark\" || ! quiet cp \"$RUNTIME_DIR/mark\"
+    \"$MARK\" || ! owner; then\n    log \"FAIL: could not write $MARK; not handed
+    over, nothing is pushed, the next start tries again\"; return\n  fi\n  our_config
+    \"$USER_DIR/.git/config\" || log \"FAIL: cannot write to the clone; nothing is
+    pushed until the next start\"\n  log \"handed over at $(g rev-parse --short HEAD):
+    agentbox-hub owns these files from now on and pushes them every hour\"\n}\n\n#
+    Every later start. Nothing here is reset, moved or committed.\ncatch_up() {\n
+    \ # No other process has this volume yet, so a lock is a killed one's. Left there,
+    it would make the\n  # hourly push skip every round without an alarm.\n  rm -f
+    \"$USER_DIR/.git/index.lock\"\n  fetch || return\n  if [ \"$(g symbolic-ref -q
+    HEAD)\" != refs/heads/main ]; then\n    log \"WARNING: main is not checked out
+    here; nothing changed, and the hourly push raises an alarm until it is\"; return\n
+    \ fi\n  new=$(g rev-parse refs/remotes/origin/main) || { log \"FAIL: cannot read
+    the clone; nothing changed\"; return; }\n  if quiet g merge-base --is-ancestor
+    \"$new\" HEAD; then\n    log \"at $(g rev-parse --short HEAD), $(g rev-list --count
+    \"$new..HEAD\") commit(s) here for the hourly push\"; return\n  fi\n  # Refused
+    by git, with nothing touched, when it would overwrite a file changed here (ignored
+    ones too).\n  if quiet g merge-base --is-ancestor HEAD \"$new\" && quiet g merge
+    -q --ff-only --no-overwrite-ignore \"$new\"; then\n    log \"at $(g rev-parse
+    --short HEAD) (fast-forward), $(g ls-files | wc -l | tr -d ' ') files\"; return\n
+    \ fi\n  branch=$(g for-each-ref --points-at \"$new\" --format='%(refname:short)'
+    'refs/heads/hub-remote-*' | head -n 1)\n  if [ -z \"$branch\" ]; then\n    branch=hub-remote-$STAMP\n
+    \   quiet g update-ref \"refs/heads/$branch\" \"$new\" \"\" || branch=\"origin/main
+    (no branch could be made)\"\n    keep_the_newest hub-remote\n  fi\n  log \"WARNING:
+    this box and the repository have both changed. main stays as it is here, the repository's
+    side is $branch; the hourly push is refused and raises an alarm until someone
+    merges it\"\n}\n\nmain() {\n  if [ \"${LIFEOS_USER_COPY:-}\" != on ]; then log
+    \"off (LIFEOS_USER_COPY is not \\\"on\\\"); nothing touched\"; return; fi\n  if
+    [ ! -s \"$KEY_FILE\" ]; then\n    log \"no key at $KEY_FILE (1Password item lifeos-user-readonly-deploy-key);
+    nothing touched\"; return\n  fi\n  umask 077\n  # In memory, and gone when this
+    ends: the key is never on the home volume.\n  trap 'rm -rf \"$RUNTIME_DIR\"' EXIT\n
+    \ trap 'exit 1' TERM INT\n  if ! mkdir -p \"$RUNTIME_DIR\" || ! cp \"$KEY_FILE\"
+    \"$RUNTIME_DIR/id\" || ! chmod 600 \"$RUNTIME_DIR/id\"; then\n    log \"FAIL:
+    could not copy the key to memory; nothing touched\"; return\n  fi\n  export HOME=\"$RUNTIME_DIR\"
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0\n  export
+    GIT_SSH_COMMAND=\"ssh -i $RUNTIME_DIR/id -o IdentitiesOnly=yes \\\n-o UserKnownHostsFile=$KNOWN_HOSTS
+    -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 -o ConnectionAttempts=3\"\n
+    \ export GIT_AUTHOR_NAME=lifeos-user-copy GIT_AUTHOR_EMAIL=lifeos-user-copy@agentbox-hub.invalid\n
+    \ export GIT_COMMITTER_NAME=lifeos-user-copy GIT_COMMITTER_EMAIL=lifeos-user-copy@agentbox-hub.invalid\n
+    \ STAMP=$(date +%Y%m%d-%H%M%S)\n  why=\"\"\n  if is_our_clone; then\n    # Kept
+    when the rest fails: before the hand-over it is what holds the push back.\n    if
+    ! our_config \"$USER_DIR/.git/config\"; then log \"FAIL: cannot write to the clone;
+    nothing changed\"; return; fi\n    if owner; then catch_up; elif refresh; then
+    hand_over; fi\n  elif first_copy; then\n    owner || hand_over\n  fi\n  # LIFEOS/MEMORY
+    links here; the backup leaves most of it out, so it can be missing.\n  if is_our_clone;
     then mkdir -p \"$USER_DIR/MEMORY\"; fi\n}\n\n# In a subshell, so not even a shell
     error can keep the pod from starting.\n( main )\nexit 0\n"
   passwd: |
@@ -124,6 +166,92 @@ data:
 kind: ConfigMap
 metadata:
   name: agentbox-lifeos-user-copy
+  namespace: agentbox-hub
+---
+apiVersion: v1
+data:
+  passwd: |
+    root:x:0:0:root:/root:/bin/sh
+    agent:x:1000:1000:agent:/home/agent:/bin/sh
+  push.sh: |
+    #!/bin/sh
+    # push.sh once   one round: commit ~/.config/LIFEOS/USER, push main, move the heartbeat
+    # push.sh loop   a round every PUSH_INTERVAL_SECONDS, each from a fresh read of this file
+    #
+    # Fast-forward only: a rejected push of main alarms and is never forced. The only force
+    # push is backup-heartbeat, a parentless empty-tree commit that carries no data, and it
+    # moves only after main pushed. The agent's ~/.gitconfig and the repo's hooks are not
+    # used: this runs with its own identity and no hooks. Never prints the key.
+    set -u
+    REPO=${LIFEOS_USER_DIR:-/home/agent/.config/LIFEOS/USER}
+    KEY_FILE=${KEY_FILE:-/run/secrets/agentbox/lifeos-user-push/key}
+    KNOWN_HOSTS=${KNOWN_HOSTS:-/run/secrets/agentbox/git-ssh-known-hosts/known_hosts}
+    RUNTIME_DIR=${RUNTIME_DIR:-/run/agentbox/lifeos-push}
+    NTFY_URL=${NTFY_URL-https://ntfy.apj.dev/infra_alerts}
+    INTERVAL=${PUSH_INTERVAL_SECONDS:-3600}
+
+    log() { echo "lifeos-user-push: $*"; }
+    alarm() {
+      log "FAIL: $*" >&2
+      [ -n "$NTFY_URL" ] && wget -q -O /dev/null --header "Title: lifeos-user push FAILED" \
+        --header "Priority: high" --header "Tags: warning" --post-data "$*" "$NTFY_URL" 2>/dev/null
+      return 1
+    }
+
+    once() {
+      if [ ! -s "$KEY_FILE" ]; then
+        log "push off: no key at $KEY_FILE (1Password item agentbox-lifeos-user-push)"
+        return 0
+      fi
+      [ -d "$REPO/.git" ] || { alarm "$REPO is not a git repo"; return 1; }
+      umask 077
+      mkdir -p "$RUNTIME_DIR"
+      cp "$KEY_FILE" "$RUNTIME_DIR/id" && chmod 600 "$RUNTIME_DIR/id"
+      export HOME="$RUNTIME_DIR" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+      export GIT_SSH_COMMAND="ssh -i $RUNTIME_DIR/id -o IdentitiesOnly=yes \
+    -o UserKnownHostsFile=$KNOWN_HOSTS -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15"
+      export GIT_AUTHOR_NAME=lifeos-push GIT_AUTHOR_EMAIL=lifeos-push@agentbox.invalid
+      export GIT_COMMITTER_NAME=lifeos-push GIT_COMMITTER_EMAIL=lifeos-push@agentbox.invalid
+      g() { git -C "$REPO" -c core.hooksPath=/dev/null -c commit.gpgSign=false "$@"; }
+
+      exec 9>"$RUNTIME_DIR/lock"
+      flock -n 9 || { log "skip: another round is running"; return 0; }
+      gitdir=$REPO/.git
+      for busy in index.lock MERGE_HEAD rebase-merge rebase-apply CHERRY_PICK_HEAD; do
+        if [ -e "$gitdir/$busy" ]; then log "skip: git is busy ($busy)"; return 0; fi
+      done
+      branch=$(g symbolic-ref -q --short HEAD)
+      [ "$branch" = main ] || { alarm "$REPO is on '${branch:-detached HEAD}', not main; nothing pushed"; return 1; }
+
+      g add -A || { alarm "git add failed"; return 1; }
+      if ! g diff --cached --quiet; then
+        g commit -q -m "chore: snapshot $(date -u +%Y-%m-%dT%H:%MZ)" || { alarm "git commit failed"; return 1; }
+        log "committed $(g rev-parse --short HEAD)"
+      fi
+      out=$(g push -q origin main 2>&1) || { alarm "push of main rejected: $(echo "$out" | tr '\n' ' ' | cut -c1-400)"; return 1; }
+
+      tree=$(g hash-object -w -t tree /dev/null)
+      hb=$(echo "heartbeat $(date -u +%Y-%m-%dT%H:%M:%SZ)" | g commit-tree "$tree") || { alarm "heartbeat commit failed"; return 1; }
+      out=$(g push -q -f origin "$hb:refs/heads/backup-heartbeat" 2>&1) || { alarm "heartbeat push failed: $(echo "$out" | tr '\n' ' ' | cut -c1-400)"; return 1; }
+      log "pushed main $(g rev-parse --short HEAD), heartbeat ${hb%"${hb#???????}"}"
+      rm -f "$RUNTIME_DIR/id"
+    }
+
+    case "${1:-}" in
+      once) once ;;
+      loop)
+        trap 'exit 0' TERM INT
+        # Let the agent container come up first.
+        sleep 60 & wait $!
+        while :; do
+          sh "$0" once
+          sleep "$INTERVAL" & wait $!
+        done ;;
+      *) echo "usage: $0 once|loop" >&2; exit 2 ;;
+    esac
+kind: ConfigMap
+metadata:
+  name: agentbox-lifeos-user-push
   namespace: agentbox-hub
 ---
 apiVersion: v1
@@ -339,6 +467,47 @@ spec:
         - mountPath: /run/secrets/agentbox/git-ssh-known-hosts
           name: git-ssh-known-hosts
           readOnly: true
+      - command:
+        - /bin/sh
+        - /opt/lifeos-user-push/push.sh
+        - loop
+        image: alpine/git:v2.54.0
+        name: lifeos-user-push
+        resources:
+          limits:
+            cpu: 500m
+            memory: 256Mi
+          requests:
+            cpu: 10m
+            memory: 32Mi
+        restartPolicy: Always
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          seccompProfile:
+            type: RuntimeDefault
+        volumeMounts:
+        - mountPath: /home/agent
+          name: home
+        - mountPath: /run/agentbox
+          name: runtime
+        - mountPath: /opt/lifeos-user-push
+          name: lifeos-user-push-script
+          readOnly: true
+        - mountPath: /etc/passwd
+          name: lifeos-user-push-script
+          readOnly: true
+          subPath: passwd
+        - mountPath: /run/secrets/agentbox/lifeos-user-push
+          name: lifeos-user-push-key
+          readOnly: true
+        - mountPath: /run/secrets/agentbox/git-ssh-known-hosts
+          name: git-ssh-known-hosts
+          readOnly: true
       nodeSelector:
         kubernetes.io/hostname: lxc-k3s2-agent-a
       priorityClassName: agentbox
@@ -364,6 +533,18 @@ spec:
           defaultMode: 292
           name: agentbox-lifeos-user-copy
         name: lifeos-user-copy-script
+      - name: lifeos-user-push-key
+        secret:
+          defaultMode: 256
+          items:
+          - key: private-key
+            path: key
+          optional: true
+          secretName: agentbox-lifeos-user-push
+      - configMap:
+          defaultMode: 292
+          name: agentbox-lifeos-user-push
+        name: lifeos-user-push-script
       - name: cache
         persistentVolumeClaim:
           claimName: agentbox-cache
@@ -591,6 +772,14 @@ metadata:
   namespace: agentbox-hub
 spec:
   itemPath: vaults/HomeLab/items/agentbox-hub-git-ssh
+---
+apiVersion: onepassword.com/v1
+kind: OnePasswordItem
+metadata:
+  name: agentbox-lifeos-user-push
+  namespace: agentbox-hub
+spec:
+  itemPath: vaults/HomeLab/items/agentbox-lifeos-user-push
 ---
 apiVersion: onepassword.com/v1
 kind: OnePasswordItem
