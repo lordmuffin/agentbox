@@ -138,6 +138,14 @@ class Dockerfile(unittest.TestCase):
         self.assertRegex(text, r"ARG HOMELAB_GITOPS_REF=[0-9a-f]{40}\n")
         self.assertIn("TDD_PREBAKED=/opt/homelab-test-env scripts/tdd/prebake.sh", text)
 
+    def test_source_refs_are_full_commit_shas(self):
+        # A short SHA can turn ambiguous as the repo grows, and then checkout fails.
+        text = DOCKERFILE.read_text()
+        refs = re.findall(r"^ARG ([A-Z_]+_REF)=(\S*)$", text, re.M)
+        self.assertTrue(refs)
+        for name, value in refs:
+            self.assertRegex(value, r"^[0-9a-f]{40}$", name)
+
     def test_tests_and_ci_stay_out_of_the_image(self):
         ignore = (ROOT / ".dockerignore").read_text().split()
         for entry in ("tests/", ".forgejo/", ".github/", ".git"):
