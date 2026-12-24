@@ -1566,6 +1566,30 @@ class HubInstance(unittest.TestCase):
         self.assertRegex(env["TETHER_SATELLITE_NAME"], SATELLITE_NAME)
         self.assertEqual(env["TETHER_SATELLITE_NAME"].split(".")[0], "agentbox-hub")
 
+    def test_self_merging_is_set_up_with_the_mounted_token_and_not_switched_on(self):
+        # README §Merging its own pull requests. PcInstance holds agentbox-pc to the same settings.
+        env = {k: v.get("value") for k, v in self.env.items()}
+        self.assertEqual({k: v for k, v in env.items() if k.startswith("TETHER_AUTO_MERGE")},
+                         {"TETHER_AUTO_MERGE_FORGE_URL": "https://git.apj.dev",
+                          "TETHER_AUTO_MERGE_FORGE_TOKEN_FILE": "/run/secrets/agentbox/forgejo-token/token"})
+        self.assertEqual(env["TETHER_APPROVAL_CONTEXT"], "true")
+        (mount,) = [m for m in self.c["volumeMounts"] if m["mountPath"] == "/run/secrets/agentbox/forgejo-token"]
+        (vol,) = [v for v in self.pod["volumes"] if v["name"] == mount["name"]]
+        self.assertEqual(vol["secret"]["secretName"], "agentbox-forgejo-token")
+        self.assertNotIn("auto-merge.json", yaml.safe_dump(self.objs))  # no policy comes with a release
+        for overlay in (LIVE, LAB, PROD):
+            text = yaml.safe_dump(build(overlay))
+            for word in ("TETHER_AUTO_MERGE", "TETHER_APPROVAL_CONTEXT"):
+                self.assertNotIn(word, text, overlay)
+
+    def test_readme_says_how_to_turn_self_merging_on_and_off(self):
+        text = (DEPLOY / "README.md").read_text().split("\n## Merging its own pull requests\n", 1)[1].split("\n## ", 1)[0]
+        policy = {"enabled": True, "repos": [{"repo": "lordmuffin/tether", "tiers": ["docs", "logic"]}]}
+        self.assertIn(json.dumps(policy), text)
+        for word in ("agentbox-hub", "agentbox-pc", "/home/agent/.tether/auto-merge.json", '{"enabled": false}',
+                     "TETHER_AUTO_MERGE_OFF", "/v1/auto-merge/kill", "list_auto_merges", "protected"):
+            self.assertIn(word, text)
+
     def test_never_both_hub_and_satellite(self):
         # entrypoint.sh lets TETHER_SATELLITES win, and tetherd refuses both; multi-tenancy
         # makes a hub and the entrypoint drops it beside a satellite. None may be set.

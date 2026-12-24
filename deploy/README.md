@@ -211,6 +211,69 @@ agentbox-hub or the live instance. Secret names and fields are as for agentbox-h
 | `agentbox-pc-git-ssh` (`private-key`) | not for the pod, but make it before the first start: without it, no git over ssh, so no push that way | **new** key (an SSH Key item, field `private key`), public half added in Forgejo with write access |
 | `agentbox-pc-anthropic-api-key` (`credential`) | no | new, or none: a login made once in the pod |
 
+## Merging its own pull requests
+
+A session on `agentbox-hub` or `agentbox-pc` can merge the pull request it opened, with Tether's
+`merge_pull_request` tool (tether issue #647, tether `docs/auto-merge.md`). **It is set up and
+switched off.** With no policy on the box, every merge asks for a tap on the phone.
+
+**What is set** (`k8s/components/satellite/satellite.yaml`, the same on both):
+
+- `TETHER_AUTO_MERGE_FORGE_URL` and `TETHER_AUTO_MERGE_FORGE_TOKEN_FILE`: git.apj.dev and the token
+  the pod already mounts (`agentbox-forgejo-token`). `entrypoint.sh` gives tetherd a 0600 copy of
+  it. With no usable token it drops both settings and logs `tetherd self-merging off`, and tetherd
+  starts without the tool. The copy is made at start: after changing the token, restart the pod.
+- `mcp__tether__merge_pull_request` and `mcp__tether__list_auto_merges` in Claude's
+  `permissions.allow`, so Claude does not ask a second time. tetherd still sends every merge the
+  policy does not cover to the phone.
+
+**What it needs in Forgejo.** The box's Forgejo account must have write access to the repository,
+or every merge fails, tapped or not. If `main` is protected with named mergers, the account must be
+one of them. Protect `main` before giving that access (see the limits).
+
+**Turn it on, for one box.** The policy is `/home/agent/.tether/auto-merge.json`, mode 0600. For the
+other box, use `-n agentbox-pc`:
+
+```sh
+kubectl -n agentbox-hub exec -i agentbox-0 -c agentbox -- sh -c \
+  'umask 077; f=/home/agent/.tether/auto-merge.json; cat >$f.new && mv $f.new $f' <<'JSON'
+{"enabled": true, "repos": [{"repo": "lordmuffin/tether", "tiers": ["docs", "logic"]}]}
+JSON
+```
+
+It takes effect within two seconds. **Writing the file skips the allow on the phone** that
+`PUT /v1/auto-merge` asks for. That route cannot be used here: tetherd's loopback gateway
+(`127.0.0.1:7777`) answers 403 to everyone while `TETHER_ALLOWED_PEERS` is unset, the boxes have no
+other listener, and the hub does not pass the route on.
+
+**Stop it at once, for one box.** The same command with this as the content:
+
+```sh
+{"enabled": false}
+```
+
+`POST /v1/auto-merge/kill` does the same and needs no phone, but gets the same 403 here. To stop it
+for good, set `TETHER_AUTO_MERGE_OFF=true` in `satellite.yaml` and release: the policy file is then
+ignored on both boxes.
+
+**See what is on and what merged by itself.** Ask a session on that box to call `list_auto_merges`.
+It shows whether the policy is in force, any fault in the file, and each merge made without a tap.
+
+**When it asks**, allow from the notification. An allow tapped in the app's Inbox does not count for
+a merge.
+
+**Limits:**
+
+- Each box has its own policy. Turning it on or off on one does nothing on the other.
+- The sessions on a box run as the same user as tetherd. They can read the token and could write the
+  policy file. So the policy is how honest sessions work, not a wall. The wall is a protected `main`
+  branch in Forgejo.
+- These always go to a person, whatever the policy says: `.forgejo`, `deploy`, `scripts`, `Makefile`,
+  `go.mod`, SQL, anything named auth, token or secret, a change over 25 files or 800 lines, and a
+  session whose start rule keeps the merge for a tap (an approval checkpoint). The tether in the
+  image at the time of writing (`fe6ac357`) cannot put a checkpoint on a satellite's session yet;
+  later ones can. A checkpoint finds its session by the worktree path the session gives the tool.
+
 ## Release flow
 
 The jarvis-voice pattern (homelab-gitops `docs/release-channels.md`), on Forgejo Actions:
