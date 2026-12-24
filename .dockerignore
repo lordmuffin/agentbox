@@ -1,9 +1,0 @@
-__pycache__/
-**/__pycache__/
-tests/
-__init__.py
-VERSION
-.git
-.forgejo/
-*.md
-.github/
