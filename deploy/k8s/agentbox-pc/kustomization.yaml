@@ -7,11 +7,14 @@ kind: Kustomization
 #
 # The same machine as ../agentbox-hub: both are ../base with ../components/satellite and the
 # live channel's image. tests/deploy (PcInstance) fails on any difference but these:
+#   ../components/factory-on  the ticket-to-merge factory is switched ON here, and in no other box:
+#                   the switch, the webhook's way in, the replay bench and agentbox-0's three items
 #   values.yaml     node, size, home volume
 #   satellite.yaml  the name the hub knows it by, and the cache limit
 #   cache-pvc.yaml  15Gi for saved builds, not 20Gi
 #   the patches below and onepassworditem-tether-hub-secret.yaml: its OWN 1Password items,
-#                   prefixed agentbox-pc-, none shared with agentbox-hub or the live instance
+#                   prefixed agentbox-pc-. Only factory-on's three are shared, with agentbox-0,
+#                   where the factory comes from
 #   NONE of Andrew's personal LifeOS files. Everything about them is in ../agentbox-hub alone, so
 #                   there is nothing here to take out. LifeOS itself is installed on the first
 #                   start as on every agentbox (AGENTBOX_LIFEOS_INSTALL keeps its default), with
@@ -25,6 +28,7 @@ resources:
   - cache-pvc.yaml
 components:
   - ../components/satellite
+  - ../components/factory-on
   - ../components/image-live
 patches:
   - path: satellite.yaml

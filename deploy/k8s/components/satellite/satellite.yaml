@@ -79,6 +79,41 @@ spec:
             # boxes run a tetherd with tether #789 (idle work trees cost no git).
             - name: TETHER_OVERLAP_INTERVAL
               value: 5m
+            # --- the factory: built in, OFF ----------------------------------------
+            # Tether's ticket-to-merge pipeline (tether docs/tsf.md, deploy/README.md §The factory).
+            # Every box carries the settings of the work itself; ../factory-on switches ONE box on.
+            # While TETHER_TSF is false tetherd reads none of the others (it does not even check
+            # them) and offers no webhook route. The values are the ones agentbox-0 runs with in
+            # homelab-gitops apps/services/agentbox/statefulset.yaml, not ../../base's older ones.
+            # TETHER_TSF_ALLOW_MERGE stays unset: a run ends in a pull request at most.
+            - name: TETHER_TSF
+              value: "false"
+            # "heavy" can take over a minute per ticket; tetherd's 15s default rejected them all.
+            - name: TETHER_TSF_CLASSIFIER_URL
+              value: https://litellm-proxy.lab.apj.dev
+            - name: TETHER_TSF_CLASSIFIER_MODEL
+              value: heavy
+            - name: TETHER_TSF_CLASSIFIER_TIMEOUT
+              value: 180s
+            # A repository in this list is one the factory can push a branch to, so one at a time.
+            # The checkout must exist, with an origin on git.apj.dev.
+            - name: TETHER_TSF_REPOS
+              value: lordmuffin/tether=/home/agent/git/tether
+            - name: TETHER_TSF_ALLOW_PR
+              value: "1"
+            - name: TETHER_TSF_FORGE_URL
+              value: https://git.apj.dev
+            # The file is mounted by ../factory-on only.
+            - name: TETHER_TSF_FORGE_TOKEN_FILE
+              value: /run/secrets/agentbox/tsf-forge-token/token
+            # tetherd's own default, written out: one run at a time.
+            - name: TETHER_TSF_MAX_RUNS
+              value: "1"
+            # An argv, no shell of tetherd's: sh only feeds the prompt file to Claude's stdin, so a
+            # ticket's text never reaches a shell. The list is what a run may do without asking.
+            - name: TETHER_TSF_BUILD_CMD
+              value: >-
+                ["sh","-c","exec claude -p --permission-mode acceptEdits --allowedTools 'Bash(git:*)' 'Bash(make:*)' 'Bash(go:*)' 'Bash(npm:*)' 'Bash(ls:*)' 'Bash(cat:*)' 'Bash(head:*)' 'Bash(tail:*)' 'Bash(grep:*)' 'Bash(rg:*)' 'Bash(wc:*)' 'Bash(pwd)' 'Bash(diff:*)' 'Bash(tree:*)' < \"$1\"","tsf-build","{prompt_file}"]
             # --- hub-only settings, gone -------------------------------------------
             - name: TETHER_TENANCY
               $patch: delete
@@ -102,8 +137,8 @@ spec:
               $patch: delete
             - name: TETHER_APP_SESSION_KEY_FILE
               $patch: delete
-            # Suggestions, Jev and the TSF classifier all run on the lab litellm-proxy
-            # with agentbox's own key; they are features of the tetherd that serves the PWA.
+            # Suggestions and Jev run on the lab litellm-proxy with agentbox's own key; they are
+            # features of the tetherd that serves the PWA.
             # TETHER_LITELLM_URL stays, as in base: it only offers "LiteLLM (local models)" in
             # New session, Traefik :8443 reaches it, and no key comes with it.
             - name: TETHER_SUGGEST_URL
@@ -116,25 +151,15 @@ spec:
               $patch: delete
             - name: TETHER_JEV_KEY_FILE
               $patch: delete
-            # The ticket-to-merge pipeline and the arena are the hub's and Andrew's.
-            - name: TETHER_TSF
-              $patch: delete
+            # What only the box that takes the tickets has; ../factory-on puts it back there. Never
+            # TETHER_TSF_BENCH_REPO here: tetherd refuses to start on it while TETHER_TSF is false.
             - name: TETHER_INGRESS_SECRET_FILE
-              $patch: delete
-            - name: TETHER_TSF_CLASSIFIER_URL
-              $patch: delete
-            - name: TETHER_TSF_CLASSIFIER_MODEL
               $patch: delete
             - name: TETHER_TSF_CLASSIFIER_KEY_FILE
               $patch: delete
-            - name: TETHER_TSF_CLASSIFIER_TIMEOUT
-              $patch: delete
-            - name: TETHER_TSF_REPOS
-              $patch: delete
-            - name: TETHER_TSF_BUILD_CMD
-              $patch: delete
             - name: TETHER_TSF_BENCH_REPO
               $patch: delete
+            # The arena is Andrew's experiment.
             - name: TETHER_ARENA
               $patch: delete
           volumeMounts:

@@ -397,6 +397,14 @@ class TsfShell(unittest.TestCase):
                 self.assertIn("tetherd tsf off: no webhook secret", logs[0])
                 self.assertEqual(list(self.run_dir.iterdir()), [])
 
+    def test_no_webhook_secret_takes_the_bench_with_it(self):
+        # tetherd exits on --tsf-bench-repo without --tsf ("needs --tsf"), so a box whose webhook
+        # secret is missing would not come up at all. The other TETHER_TSF_* do nothing alone.
+        logs, out = self.run_tsf(TETHER_TSF="true", TETHER_INGRESS_SECRET_FILE=f"{self.tmp}/mnt/nope",
+                                 TETHER_TSF_BENCH_REPO="/r/tsf-bench", TETHER_TSF_REPOS="o/n=/r", TETHER_TSF_MAX_RUNS="1")
+        self.assertEqual(out, {"TETHER_TSF_REPOS": "o/n=/r", "TETHER_TSF_MAX_RUNS": "1"})
+        self.assertEqual(len(logs), 1)
+
     def test_no_classifier_key_turns_the_classifier_off(self):
         logs, out = self.run_tsf(TETHER_TSF="1", TETHER_INGRESS_SECRET_FILE=str(self.ingress),
                                  TETHER_TSF_CLASSIFIER_URL=self.url, TETHER_TSF_CLASSIFIER_KEY_FILE=f"{self.tmp}/mnt/nope")

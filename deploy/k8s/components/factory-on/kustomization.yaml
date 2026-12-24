@@ -1,0 +1,30 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+# Switches the ticket-to-merge factory (Tether's TSF) ON in one box. Every satellite carries the
+# factory, switched off (../satellite/satellite.yaml); this holds only what the box that takes the
+# tickets itself needs on top: the switch, the webhook's way in, the replay bench and three keys.
+#
+# ONE OVERLAY ONLY, today ../../agentbox-pc. Each tetherd keeps its own list of the tickets it has
+# seen, so two boxes that both take tickets can start the same run twice. tests/deploy
+# FactoryInOneBox fails on a second one. Stage 2 (Tether: the hub takes the tickets in and hands
+# each run to a box) removes that limit.
+#
+# To move the factory, move the line `- ../components/factory-on` from one overlay's `components:`
+# to the other's, right after `../components/satellite`: a component is applied in order, and that
+# one takes out of the base what this one puts back. Then the route to the Service and the
+# certificate must follow (homelab-gitops). deploy/README.md §The factory.
+resources:
+  # Copies of ../../base's Service, ingress NetworkPolicy and bench script: ../satellite deletes them
+  # for every box, and kustomize lets no component read a file outside its own directory.
+  # tests/deploy (FactoryOn) fails when a copy differs from its original.
+  - service.yaml
+  - networkpolicy.yaml
+  - tsf-bench-init-configmap.yaml
+  - onepassworditems.yaml
+patches:
+  - path: factory-on.yaml
+    target:
+      group: apps
+      version: v1
+      kind: StatefulSet
+      name: agentbox
