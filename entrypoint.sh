@@ -202,11 +202,12 @@
 #                             a usable secret all satellite settings are unset (logged).
 #   TETHER_TSF, TETHER_INGRESS_SECRET_FILE, TETHER_TSF_CLASSIFIER_KEY_FILE  the ticket-to-merge
 #                             pipeline (tether docs/tsf.md; unset: off). Both files get 0600
-#                             copies. No webhook secret: TETHER_TSF is unset (off, logged). No
-#                             classifier key: TETHER_TSF_CLASSIFIER_URL is unset too (logged), so
-#                             tetherd acts on no event. TETHER_TSF_FORGE_TOKEN_FILE (pull requests,
-#                             --tsf-allow-pr) gets a 0600 copy too; a missing token unsets it and
-#                             TETHER_TSF_ALLOW_PR (logged). The other TETHER_TSF_* pass through.
+#                             copies. No webhook secret: TETHER_TSF and TETHER_TSF_BENCH_REPO are
+#                             unset (off, logged). No classifier key: TETHER_TSF_CLASSIFIER_URL is
+#                             unset too (logged), so tetherd acts on no event.
+#                             TETHER_TSF_FORGE_TOKEN_FILE (pull requests, --tsf-allow-pr) gets a
+#                             0600 copy too; a missing token unsets it and TETHER_TSF_ALLOW_PR
+#                             (logged). The other TETHER_TSF_* pass through.
 #   TETHER_AUTO_MERGE_FORGE_URL, TETHER_AUTO_MERGE_FORGE_TOKEN_FILE  the Forgejo and the token that
 #                             the merge_pull_request tool merges with (tether docs/auto-merge.md;
 #                             unset: no such tool). The token gets a 0600 copy. Without a usable
@@ -883,8 +884,9 @@ multi_tenancy() {
 # Ticket-to-merge pipeline (TETHER_TSF, tether docs/tsf.md). tetherd exits when
 # --ingress-secret-file or --tsf-classifier-key-file is group-readable, and both mounts
 # are 0440 (fsGroup), so each gets a 0600 private copy. Missing pieces fail closed and
-# never stop tetherd: no webhook secret turns the pipeline off, no classifier key turns
-# the classifier off (tetherd then acts on no event). Secrets are never logged.
+# never stop tetherd: no webhook secret turns the pipeline off (and takes the replay bench with
+# it: tetherd exits on --tsf-bench-repo without --tsf), no classifier key turns the classifier
+# off (tetherd then acts on no event). Secrets are never logged.
 tsf_secrets() {
   [[ ${TETHER_TSF:-} =~ ^(1|t|T|true|TRUE|True)$ ]] || return 0
   local copy classifier=off
@@ -892,7 +894,7 @@ tsf_secrets() {
     export TETHER_INGRESS_SECRET_FILE=$copy
   else
     log "tetherd tsf off: no webhook secret at ${TETHER_INGRESS_SECRET_FILE:-(TETHER_INGRESS_SECRET_FILE unset)}"
-    unset TETHER_TSF TETHER_INGRESS_SECRET_FILE; return 0
+    unset TETHER_TSF TETHER_INGRESS_SECRET_FILE TETHER_TSF_BENCH_REPO; return 0
   fi
   if [[ -n ${TETHER_TSF_CLASSIFIER_KEY_FILE:-} ]]; then
     if copy=$(private_copy "$TETHER_TSF_CLASSIFIER_KEY_FILE" tsf-classifier.key); then

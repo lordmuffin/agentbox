@@ -2,7 +2,8 @@ apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 # What makes an agentbox a coding SATELLITE of the multi-tenant Tether hub, shared by
 # ../../agentbox-hub and ../../agentbox-pc so the two stay the same machine. It turns ../../base
-# into a pod that dials out to the hub and serves nothing:
+# into a pod that dials out to the hub and serves nothing, with the ticket-to-merge factory built in and
+# switched off (../factory-on switches it on, in one box):
 #   the delete patches below  objects a satellite has no use for
 #   satellite.yaml            hub-only settings out, satellite settings in, the cache claim
 #   no-listener.yaml          the port and annotation of a proxy listener that isn't there
@@ -18,7 +19,8 @@ patches:
   # base is shared with the live instance and stays as it is). One entry per object:
   # kustomize panics on several $patch: delete documents in one patch. deploy/README.md
   # §Hub instance says why for each group; tests/deploy pins the list.
-  # A satellite is not a hub: nothing here serves the PWA, signs a tenant in or takes webhooks.
+  # A satellite is not a hub: nothing here serves the PWA, signs a tenant in or takes webhooks. The
+  # one box that takes the factory's webhook gets that back from ../factory-on.
   - patch: |-
       $patch: delete
       apiVersion: onepassword.com/v1
@@ -76,7 +78,8 @@ patches:
       kind: OnePasswordItem
       metadata:
         name: agentbox-netbird-setup-key
-  # The ticket-to-merge bench belongs to TSF, and TSF is the hub's.
+  # The replay bench is only in the box that takes the tickets (../factory-on). The factory itself is
+  # in every box, switched off (satellite.yaml).
   - patch: |-
       $patch: delete
       apiVersion: v1

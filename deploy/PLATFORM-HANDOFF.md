@@ -401,10 +401,11 @@ namespace, in the namespace `agentbox-hub`.
 | `lifeos-user-readonly-deploy-key` (`private-key`) | `agentbox-lifeos-user-readonly` | no (without it the pod starts with LifeOS's blank personal files) | **new SSH key**, its public half a **read-only** deploy key on `lordmuffin/lifeos-user`. Never `agentbox-lifeos-user-push`'s: that one can write. With it, Andrew's personal LifeOS files are copied into this pod at each start; `deploy/README.md` §Hub instance says how to take them out before anyone else gets access. |
 
 Not needed, so no item (the live instance has them): `agentbox-tether-app-session`,
-`agentbox-tether-seal`, `agentbox-tether-vapid`, `agentbox-tether-ingress`,
-`agentbox-tether-satellite-andrew-gamingpc` (hub-only); `LiteLLM Proxy Key - agentbox`
-(suggestions, Jev and the TSF classifier belong to the tetherd that serves the PWA, so no
-`litellm-proxy-keys` entry either; `TETHER_LITELLM_URL` is set, without a key); `NetBird Setup Key - agentbox` (see below);
+`agentbox-tether-seal`, `agentbox-tether-vapid`,
+`agentbox-tether-satellite-andrew-gamingpc` (hub-only); `agentbox-tether-ingress`,
+`agentbox-tsf-forge-token` and `LiteLLM Proxy Key - agentbox` (the ticket-to-merge factory is built in
+but off here, so its three items go to `agentbox-pc` alone; suggestions and Jev, which use the last one
+too, belong to the tetherd that serves the PWA; `TETHER_LITELLM_URL` is set, without a key); `NetBird Setup Key - agentbox` (see below);
 `agentbox-lifeos-user-push` (Andrew's backup push); the op service account (no `tetherd
 secret` requests on a satellite; the base has no volume for it).
 
@@ -469,8 +470,8 @@ agentbox-hub.
 
 ### The 1Password items (HomeLab vault)
 
-None is made here and none is shared with another instance. Fields and values: `deploy/README.md`
-§PC instance.
+None is made here. None is shared with another instance, except the factory's three. Fields and
+values: `deploy/README.md` §PC instance and §The factory.
 
 - For the pod, required: `agentbox-pc-tether-hmac`, `agentbox-pc-registry-pull`,
   `agentbox-pc-forgejo-token`. `agentbox-pc-tether-hub-secret` is optional for the pod, but the hub
@@ -480,6 +481,9 @@ None is made here and none is shared with another instance. Fields and values: `
   was not pushed is lost with the PC. The command and where its public half goes: homelab-gitops
   `docs/agentbox.md` §Third instance.
 - For the pod, optional: `agentbox-pc-anthropic-api-key`.
+- For the ticket-to-merge factory, optional and **already there, nothing to make**: `agentbox-tether-ingress`,
+  `LiteLLM Proxy Key - agentbox` and `agentbox-tsf-forge-token`, the items agentbox-0 uses. The factory moves
+  from there to here with them.
 - For Flux: `flux-tenant-agentbox-pc-deploy-key` (a read-only deploy key on `lordmuffin/agentbox`)
   and `flux-tenant-agentbox-pc-commit-status`.
 - None for Andrew's personal LifeOS files: this instance does not have them, so
@@ -490,9 +494,22 @@ None is made here and none is shared with another instance. Fields and values: `
 The hub lists `agentbox-pc=<file of agentbox-pc-tether-hub-secret>` in its `TETHER_SATELLITES` (plain
 name, operator tenant). The pod says `TETHER_SATELLITE_NAME=agentbox-pc`; the two must match.
 
+### The factory's webhook
+
+`agentbox-pc` uses `k8s/components/factory-on`, so it is the one box that takes tickets. For Forgejo's
+webhook to reach it the platform must, in this order:
+
+1. reflect Secret `tetherd-server-tls` into namespace `agentbox-pc`, and have the certificate cover the name
+   Traefik asks for. Without the Secret the pod runs with no listener; when it appears, Reloader restarts the pod;
+2. send `POST https://tether-app.apj.dev/v1/ingress/events/forgejo` to Service `agentbox` in namespace
+   `agentbox-pc`, port 7443, mutual TLS with the same client certificate as today. Only pods of namespace
+   `traefik` are let in;
+3. switch the factory off on agentbox-0 **before** the release that carries this one, or both boxes are ready to
+   take tickets. Only the box the route points at gets the webhook, so the route decides in between.
+
 ### What the node must know
 
-- Requests 2 CPU and 3Gi, limits 4 CPU and 6Gi, beside the Forgejo runners.
+- Requests 2 CPU and 3Gi, limits 8 CPU and 12Gi, beside the Forgejo runners.
 - No `gaming` toleration: a restarted pod waits while Andrew plays, a running one stays.
 - The PodDisruptionBudget (`maxUnavailable: 0`) is there as on every agentbox, so a `kubectl drain` of
   the PC waits for the pod to be deleted by hand.

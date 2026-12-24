@@ -173,12 +173,12 @@ spec:
       automountServiceAccountToken: false
       containers:
       - env:
+        - name: TETHER_SATELLITE_NAME
+          value: agentbox-hub
         - name: TETHER_HUB_URL
           value: https://tetherd-hub.apj.dev
         - name: TETHER_HUB_SECRET_FILE
           value: /run/secrets/agentbox/tether-hub/secret
-        - name: TETHER_SATELLITE_NAME
-          value: agentbox-hub
         - name: TETHER_HUB_SESSIONS
           value: "true"
         - name: TETHER_WEBPUSH_SUBJECT
@@ -199,6 +199,29 @@ spec:
           value: "true"
         - name: TETHER_OVERLAP_INTERVAL
           value: 5m
+        - name: TETHER_TSF
+          value: "false"
+        - name: TETHER_TSF_CLASSIFIER_URL
+          value: https://litellm-proxy.lab.apj.dev
+        - name: TETHER_TSF_CLASSIFIER_MODEL
+          value: heavy
+        - name: TETHER_TSF_CLASSIFIER_TIMEOUT
+          value: 180s
+        - name: TETHER_TSF_REPOS
+          value: lordmuffin/tether=/home/agent/git/tether
+        - name: TETHER_TSF_ALLOW_PR
+          value: "1"
+        - name: TETHER_TSF_FORGE_URL
+          value: https://git.apj.dev
+        - name: TETHER_TSF_FORGE_TOKEN_FILE
+          value: /run/secrets/agentbox/tsf-forge-token/token
+        - name: TETHER_TSF_MAX_RUNS
+          value: "1"
+        - name: TETHER_TSF_BUILD_CMD
+          value: '["sh","-c","exec claude -p --permission-mode acceptEdits --allowedTools
+            ''Bash(git:*)'' ''Bash(make:*)'' ''Bash(go:*)'' ''Bash(npm:*)'' ''Bash(ls:*)''
+            ''Bash(cat:*)'' ''Bash(head:*)'' ''Bash(tail:*)'' ''Bash(grep:*)'' ''Bash(rg:*)''
+            ''Bash(wc:*)'' ''Bash(pwd)'' ''Bash(diff:*)'' ''Bash(tree:*)'' < \"$1\"","tsf-build","{prompt_file}"]'
         - name: NODE_OPTIONS
           value: --max-old-space-size=3072
         - name: GOMAXPROCS
@@ -329,9 +352,6 @@ spec:
           type: RuntimeDefault
       terminationGracePeriodSeconds: 120
       volumes:
-      - name: cache
-        persistentVolumeClaim:
-          claimName: agentbox-cache
       - name: lifeos-user-readonly-key
         secret:
           defaultMode: 256
@@ -344,6 +364,9 @@ spec:
           defaultMode: 292
           name: agentbox-lifeos-user-copy
         name: lifeos-user-copy-script
+      - name: cache
+        persistentVolumeClaim:
+          claimName: agentbox-cache
       - name: tether-hub
         secret:
           defaultMode: 256
