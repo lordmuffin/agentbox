@@ -121,6 +121,13 @@ class Dockerfile(unittest.TestCase):
         runs = " ".join(a for i, a in self.ins[last:] if i == "RUN")
         self.assertRegex(runs, r"apt-get install[^&]*\bpython3-yaml\b")
 
+    def test_final_stage_has_a_cxx_toolchain_for_node_gyp(self):
+        # LifeOS's `bun install` compiles node-pty; without g++ it exits 1.
+        last = max(n for n, (i, _) in enumerate(self.ins) if i == "FROM")
+        runs = " ".join(a for i, a in self.ins[last:] if i == "RUN")
+        for pkg in ("g\\+\\+", "make", "python3"):
+            self.assertRegex(runs, r"apt-get install[^&]*\s" + pkg + r"\s")
+
     def test_final_stage_can_run_make_test_offline(self):
         # homelab-gitops docs/agentbox.md §Test environment.
         last = max(n for n, (i, _) in enumerate(self.ins) if i == "FROM")

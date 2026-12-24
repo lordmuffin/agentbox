@@ -146,11 +146,13 @@ ARG PLAYWRIGHT_MCP_VERSION=0.0.84
 # testenv stage bakes the wheelhouse they install from. chromium and the two font packages
 # are for agents testing web apps (README §Browser testing) and for tetherd's Browser pane
 # (README §Tether Browser pane; tetherd finds `chromium` on PATH): without fonts pages
-# render boxes and screenshots are useless.
+# render boxes and screenshots are useless. g++ is for node-gyp (with make and python3 above):
+# LifeOS's `bun install` builds node-pty from source on linux-x64, and fails without a C++
+# compiler.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       bash bsdextrautils ca-certificates chromium curl fonts-liberation fonts-noto-color-emoji \
-      git jq libatomic1 libssl3t64 make openssh-client openssh-server python3 python3-pip python3-venv python3-yaml ripgrep tmux util-linux \
+      g++ git jq libatomic1 libssl3t64 make openssh-client openssh-server python3 python3-pip python3-venv python3-yaml ripgrep tmux util-linux \
       xz-utils zlib1g \
  && rm -f /etc/ssh/ssh_host_* \
  && rm -rf /var/lib/apt/lists/*
