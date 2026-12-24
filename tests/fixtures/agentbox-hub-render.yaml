@@ -197,6 +197,8 @@ spec:
           value: /run/secrets/agentbox/forgejo-token/token
         - name: TETHER_APPROVAL_CONTEXT
           value: "true"
+        - name: TETHER_OVERLAP_INTERVAL
+          value: 5m
         - name: NODE_OPTIONS
           value: --max-old-space-size=3072
         - name: GOMAXPROCS

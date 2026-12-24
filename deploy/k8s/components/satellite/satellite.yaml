@@ -73,6 +73,12 @@ spec:
             # or decision uses it, and it is not in the push.
             - name: TETHER_APPROVAL_CONTEXT
               value: "true"
+            # The overlap check runs git in every work tree. At the 20s default, about 95 work
+            # trees cost agentbox-hub 2.7 cores with every session idle. At 5m, a warning that
+            # two sessions change the same files can come up to 5 minutes late. Goes once these
+            # boxes run a tetherd with tether #789 (idle work trees cost no git).
+            - name: TETHER_OVERLAP_INTERVAL
+              value: 5m
             # --- hub-only settings, gone -------------------------------------------
             - name: TETHER_TENANCY
               $patch: delete
