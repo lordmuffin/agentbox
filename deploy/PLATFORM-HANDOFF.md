@@ -383,10 +383,10 @@ arrives through a `OnePasswordItem` in the tenant, as the live instance's do.
 
 ### Secrets: the 1Password items (HomeLab vault) the namespace needs
 
-Each is its own item, prefixed `agentbox-hub-`; none is shared with the live instance (the
-overlay patches every `itemPath`; a test fails on any item the live render also reads). The one
-without the prefix is `lifeos-user-readonly-deploy-key`, named in homelab-gitops
-`docs/lifeos-user-backup.md`.
+Each is its own item, prefixed `agentbox-hub-`; the overlay patches every `itemPath`, and a test
+fails on any item the live render also reads, but one: `agentbox-lifeos-user-push`, which moves here
+from agentbox-0 with the hourly backup. That one and `lifeos-user-readonly-deploy-key` have no
+prefix; both are named in homelab-gitops `docs/lifeos-user-backup.md`.
 **Items are not created here.** The Kubernetes Secret each makes is named as in the live
 namespace, in the namespace `agentbox-hub`.
 
@@ -398,7 +398,8 @@ namespace, in the namespace `agentbox-hub`.
 | `agentbox-hub-forgejo-token` (`token`) | `agentbox-forgejo-token` | **yes** (volume not optional) | **new token recommended**, scoped to what this satellite's agents may do; the live one is `lordmuffin`'s. Reusing it works. tetherd's `merge_pull_request` uses it too, so its account needs write access to a repository it is to merge in (`deploy/README.md` §Merging its own pull requests; the same for `agentbox-pc-forgejo-token`). |
 | `agentbox-hub-git-ssh` (`private-key`) | `agentbox-git-ssh` | no | **new SSH key**; its public half is added in Forgejo. Reusing the live key makes the two pods one identity. |
 | `agentbox-hub-anthropic-api-key` (`credential`) | `agentbox-anthropic-api-key` | no | **new or none**: with it Claude Code bills the API; without it the pod uses a subscription login made once inside the pod (`claude login`, stored on the home volume). That login is its own, so decide whose account. |
-| `lifeos-user-readonly-deploy-key` (`private-key`) | `agentbox-lifeos-user-readonly` | no (without it the pod starts with LifeOS's blank personal files) | **new SSH key**, its public half a **read-only** deploy key on `lordmuffin/lifeos-user`. Never `agentbox-lifeos-user-push`'s: that one can write. With it, Andrew's personal LifeOS files are copied into this pod at each start; `deploy/README.md` §Hub instance says how to take them out before anyone else gets access. |
+| `lifeos-user-readonly-deploy-key` (`private-key`) | `agentbox-lifeos-user-readonly` | no (without it the pod starts with LifeOS's blank personal files) | **new SSH key**, its public half a **read-only** deploy key on `lordmuffin/lifeos-user`. Never `agentbox-lifeos-user-push`'s: that one can write. With it, Andrew's personal LifeOS files are brought up to date in this pod at each start; `deploy/README.md` §Hub instance says how to take them out before anyone else gets access. |
+| `agentbox-lifeos-user-push` (`private-key`) | `agentbox-lifeos-user-push` | no (without it nothing backs these files up) | **the item agentbox-0's push uses**, nothing to make. **Stop agentbox-0's push before the release that brings this**: the files have one owner. |
 
 Not needed, so no item (the live instance has them): `agentbox-tether-app-session`,
 `agentbox-tether-seal`, `agentbox-tether-vapid`,
@@ -406,7 +407,7 @@ Not needed, so no item (the live instance has them): `agentbox-tether-app-sessio
 `agentbox-tsf-forge-token` and `LiteLLM Proxy Key - agentbox` (the ticket-to-merge factory is built in
 but off here, so its three items go to `agentbox-pc` alone; suggestions and Jev, which use the last one
 too, belong to the tetherd that serves the PWA; `TETHER_LITELLM_URL` is set, without a key); `NetBird Setup Key - agentbox` (see below);
-`agentbox-lifeos-user-push` (Andrew's backup push); the op service account (no `tetherd
+the op service account (no `tetherd
 secret` requests on a satellite; the base has no volume for it).
 
 **NetBird**: not joined (`AGENTBOX_NETBIRD=off`). The live pod's NetBird setup key puts its
@@ -487,7 +488,7 @@ values: `deploy/README.md` §PC instance and §The factory.
 - For Flux: `flux-tenant-agentbox-pc-deploy-key` (a read-only deploy key on `lordmuffin/agentbox`)
   and `flux-tenant-agentbox-pc-commit-status`.
 - None for Andrew's personal LifeOS files: this instance does not have them, so
-  `lifeos-user-readonly-deploy-key` stays agentbox-hub's.
+  `lifeos-user-readonly-deploy-key` and `agentbox-lifeos-user-push` stay agentbox-hub's.
 
 ### The hub's side
 

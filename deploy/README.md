@@ -73,6 +73,7 @@ and emptying it is always safe: README §Build cache says how, and how its size 
 | `TETHER_LITELLM_URL` | offers "LiteLLM (local models)" in New session; Traefik `:8443` reaches it. No key comes with it |
 | Gemini CLI and Antigravity | in the image; the egress list has the hosts they need |
 | git ssh key, known hosts, Forgejo token, registry pull | clone, push, `fj`, image pull |
+| the hourly backup of Andrew's LifeOS files (sidecar `lifeos-user-push`), **on agentbox-hub only** | it owns those files (below) |
 | optional Anthropic API key | otherwise a login made in the pod |
 | the Go and npm caches, on a claim instead of an emptyDir | the first Go build after a restart took over 10 minutes |
 | the ticket-to-merge factory's settings, **switched off** (`TETHER_TSF=false`) | every box can do the factory's work; one takes the tickets (§The factory) |
@@ -88,14 +89,13 @@ and emptying it is always safe: README §Build cache says how, and how its size 
 | suggestions, Jev and the litellm key | features of the tetherd that serves the PWA |
 | sshd, the authorized-keys ConfigMap, `agentbox-ssh-pc` ServiceAccount/Role/RoleBinding | no PC ssh path |
 | NetBird and its key | puts the pod on the prod overlay network; not wanted for a satellite |
-| lifeos-user-push sidecar | the backup of Andrew's LifeOS files is agentbox-0's job |
-| LifeOS's background jobs (`AGENTBOX_LIFEOS=off`): dashboard, activity capture, nightly model calls | they run on agentbox-0 alone, so not twice on one Claude login, and add no load to this 4 CPU pod |
+| LifeOS's background jobs (`AGENTBOX_LIFEOS=off`): dashboard, activity capture, nightly model calls | off on both satellites, decided 2026-12-23. agentbox-0 runs them, and they stop when it goes |
 | kubectl-readonly and alerts components | no cluster read for this pod; the alerts are k3s2-live's |
 | the tether-mcp sidecar | this repo's base has none (the live pod's comes from the unmigrated homelab-gitops StatefulSet), so there was nothing to strip |
 
 **Left out on purpose.** An agent session should find the same setup here as on agentbox-0.
 These are access rights or jobs, not setup, so this machine does without them: taking in
-tickets for the ticket-to-merge factory (which is built in, and off here), the lifeos-user backup push, NetBird, sshd, read-only kubectl,
+tickets for the ticket-to-merge factory (which is built in, and off here), LifeOS's background jobs, NetBird, sshd, read-only kubectl,
 the 1Password token (`tetherd secret`) and the exe.dev key. `HUB_WITHOUT` in
 `tests/deploy/test_agentbox.py` holds the full list, hub-only settings included, and a test
 fails when the overlay drops or turns off anything else.
@@ -107,30 +107,45 @@ Traefik `:8444`. The hub's address
 192.168.10.20:443 is not a rule of its own: kube-router matches after DNAT, so the VIP never
 matches; the Traefik `:8443` rule is what admits it, as it does git.apj.dev.
 
-**Andrew's personal LifeOS files are on this machine.** agentbox-hub starts with a copy of
-`~/.config/LIFEOS/USER` from agentbox-0, taken from its backup repository
-`lordmuffin/lifeos-user` (agentbox-0 pushes there every hour). No other agentbox gets it: a new
-install anywhere else has LifeOS's blank files.
+**Andrew's personal LifeOS files are on this machine.** agentbox-hub owns
+`~/.config/LIFEOS/USER` and backs it up to `lordmuffin/lifeos-user` every hour. agentbox-0 did both
+until it was retired. No other agentbox gets these files: a new install anywhere else has LifeOS's
+blank ones.
 
-- The init container `lifeos-user-copy` (`k8s/agentbox-hub/lifeos-user-copy-configmap.yaml`)
-  refreshes the copy **at each start, not in between**, with a read-only key, in at most a
-  minute. Whatever goes wrong, it logs one line, changes nothing and lets the pod start.
-- It never pushes. **What LifeOS learns here stays on this machine** and does not go back to
-  agentbox-0: before each refresh, local changes are committed to a branch
-  `hub-local-<date>-<time>` in that directory (the newest 20 are kept), and then `main` is reset.
-  A directory that is not a clone of that repository is moved to `USER.before-copy-<date>-<time>`
-  beside it, never deleted.
-- **Every agent running here can read these files.**
+- **Every hour** the sidecar `lifeos-user-push` (`k8s/agentbox-hub/lifeos-user-push/`) commits what
+  changed and pushes `main`, never forced. A failure sends an alarm to ntfy. Without its key
+  (item `agentbox-lifeos-user-push`) it logs `push off` and nothing is backed up; the platform's
+  freshness check alarms after 36 hours.
+- **At each start** the init container `lifeos-user-copy` (`k8s/agentbox-hub/lifeos-user-copy-configmap.yaml`)
+  fetches with a read-only key, in at most a minute, and moves `main` forward if it can. It never throws
+  local work away and never pushes. When this box and the repository have both changed, `main` stays as
+  it is here, the repository's side is saved as branch `hub-remote-<date>-<time>`, and the hourly push
+  alarms until someone merges that branch into `main`, in `~/.config/LIFEOS/USER`. Whatever goes wrong,
+  it logs one line and lets the pod start.
+- **The first start is the hand-over.** agentbox-0 owned the files until then, so that one start still
+  resets `main` to the repository. What was here goes to a branch `hub-local-<date>-<time>` first, as
+  before (the newest 20 are kept; they hold what LifeOS learned here until now). It then writes
+  `~/.local/state/agentbox/lifeos-user-owner`. Until that file exists nothing can be pushed from here, and
+  the push alarms. Delete it only to have the next start reset to the repository again.
+- **Never two owners.** agentbox-0's push must be stopped before the release that brings this, and
+  before that its last push must have gone through.
+- A directory that is no git repository is moved to `USER.before-copy-<date>-<time>`, never deleted.
+- **Every agent running here can read these files**, and change them: the change is backed up within the
+  hour. The write key is mounted in the sidecar only, but an agent here can get at it (they run as the
+  same user and share a home and `/run/agentbox`). It opens `lordmuffin/lifeos-user` and nothing else.
 
-This overlay was written for a machine other people's agents run in. So **take the copy out
+This overlay was written for a machine other people's agents run in. So **take the files out
 before anyone else gets access to it**:
 
-1. Set `LIFEOS_USER_COPY` to `off` on the init container in `k8s/agentbox-hub/satellite.yaml` and
-   release. That stops the refresh, but leaves the files already copied.
-2. Then remove them by hand, in the pod: `rm -rf ~/.config/LIFEOS/USER
-   ~/.config/LIFEOS/USER.before-copy-*`. The directory holds the whole history, local branches
-   included. Delete the read-only deploy key on `lordmuffin/lifeos-user` too. To give LifeOS blank
-   files again, run `/LifeOS setup` in Claude Code.
+1. Decide who owns and backs up the files next; after step 2 nobody does. Check that the last push went
+   through (the sidecar's log).
+2. In `k8s/agentbox-hub/satellite.yaml` set `LIFEOS_USER_COPY` to `off` and delete the init container
+   `lifeos-user-push` and its two volumes, and take `lifeos-user-push` out of `components:` in
+   `kustomization.yaml`. Release. That stops the fetch and the push, but leaves the files.
+3. Then remove them by hand, in the pod: `rm -rf ~/.config/LIFEOS/USER
+   ~/.config/LIFEOS/USER.before-copy-* ~/.local/state/agentbox/lifeos-user-owner`. The directory holds
+   the whole history, local branches included. Replace both deploy keys on `lordmuffin/lifeos-user`, the
+   read-only one and the write key. To give LifeOS blank files again, run `/LifeOS setup` in Claude Code.
 
 Notes agents made from these files elsewhere (session transcripts under `~/.claude/projects`,
 for example) are not removed by this.
@@ -150,9 +165,10 @@ secret exists the entrypoint logs "satellite off" and runs a plain tetherd.
 
 ### Secrets and 1Password items for agentbox-hub
 
-Each item is its own, prefixed `agentbox-hub-`, in vault HomeLab; none is shared with the live
-instance. One is not prefixed: `lifeos-user-readonly-deploy-key`, whose name homelab-gitops
-`docs/lifeos-user-backup.md` sets. It is read-only and the live instance does not use it. Items are made by hand (nothing here creates them).
+Each item is its own, prefixed `agentbox-hub-`, in vault HomeLab. Two are not, both named in
+homelab-gitops `docs/lifeos-user-backup.md`: the read-only `lifeos-user-readonly-deploy-key`, and
+`agentbox-lifeos-user-push`, which is agentbox-0's own and moves here with the backup. No other item is
+shared with the live instance. Items are made by hand (nothing here creates them).
 
 | Item (field) | Secret in `agentbox-hub` | Required | Value |
 |---|---|---|---|
@@ -163,8 +179,9 @@ instance. One is not prefixed: `lifeos-user-readonly-deploy-key`, whose name hom
 | `agentbox-hub-git-ssh` (`private-key`) | `agentbox-git-ssh` | no | **new** key, public half added in Forgejo |
 | `agentbox-hub-anthropic-api-key` (`credential`) | `agentbox-anthropic-api-key` | no | new, or none: a subscription login made once in the pod |
 | `lifeos-user-readonly-deploy-key` (`private-key`) | `agentbox-lifeos-user-readonly` | no, without it: LifeOS's blank files | **new** SSH key, public half a **read-only** deploy key on `lordmuffin/lifeos-user`; never the key of the hourly push |
+| `agentbox-lifeos-user-push` (`private-key`) | `agentbox-lifeos-user-push` | no, without it: no backup | already there, nothing to make: the **write** deploy key agentbox-0's push used |
 
-No NetBird item, litellm key, op service account, VAPID, seal, app-session or lifeos push key.
+No NetBird item, litellm key, op service account, VAPID, seal or app-session key.
 `PLATFORM-HANDOFF.md` §Hub instance has the same list with the platform side.
 
 ## PC instance: agentbox-pc
@@ -187,7 +204,7 @@ and drops, its egress and its saved builds holds here, and a test fails on any d
 | The factory | built in, off | **on** (`k8s/components/factory-on`): a listener on 7443 for Forgejo's webhook, its Service and ingress policy, the replay bench |
 | Home, saved builds | 40Gi, 20Gi | 20Gi, 15Gi (`AGENTBOX_CACHE_MAX_GB=15`): the disk is shared with games |
 | Name at the hub | `agentbox-hub` | `agentbox-pc`, in the hub's own `TETHER_SATELLITES` |
-| LifeOS personal files | a copy of Andrew's | LifeOS's blank ones; nothing of the copy is in this overlay |
+| LifeOS personal files | Andrew's, owned and backed up there | LifeOS's blank ones; nothing about Andrew's is in this overlay |
 
 **While Andrew plays.** The pod tolerates no `gaming` taint: a running pod is not evicted, but one
 that restarts then waits (Pending) until he stops. The node's permanent taint is only a preference
@@ -377,7 +394,7 @@ lints. The deploy branches are the only place CI writes a pin.
   parity with today's k3s2 objects, the overlays and the channel pins. Set
   `HOMELAB_GITOPS=<checkout>` (and have `kustomize` on PATH) to run the ones that read
   platform files; they skip otherwise.
-  `test_lifeos_user_copy.py` runs agentbox-hub's copy script against local repositories.
+  `test_lifeos_user_copy.py` runs agentbox-hub's copy and push scripts against local repositories.
 - `.forgejo/workflows/tenant.yml`: homelab-gitops' `scripts/flux_tenant_lint` for k3s2
   and prod, then `tests/deploy/` against homelab-gitops pinned at `HOMELAB_GITOPS_SHA`.
   Bump that SHA on purpose. It runs on pull requests (and by hand), not on a push to `main`:

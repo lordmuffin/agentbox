@@ -1373,10 +1373,14 @@ HUB_ITEMS = {
     "agentbox-git-ssh": ("agentbox-hub-git-ssh", True),
     "agentbox-anthropic-api-key": ("agentbox-hub-anthropic-api-key", True),
     "agentbox-lifeos-user-readonly": ("lifeos-user-readonly-deploy-key", True),
+    "agentbox-lifeos-user-push": ("agentbox-lifeos-user-push", True),
 }
 # The one item without the agentbox-hub- prefix: homelab-gitops docs/lifeos-user-backup.md
 # names it. Read-only, and the live render does not use it.
 HUB_UNPREFIXED_ITEMS = {"lifeos-user-readonly-deploy-key"}
+# The one item shared with agentbox-0, on purpose: the hourly backup of Andrew's LifeOS files moves
+# here with its write key. agentbox-0 must have stopped pushing before the release that carries this.
+HUB_MOVED_ITEMS = {"agentbox-lifeos-user-push"}
 # Everything the live pod has and the hub instance does not, with the reason. An agent session
 # must find the same setup on both machines, so what is NOT here may not be missing or off
 # there: either give agentbox-hub the setting too, or add it here and to deploy/README.md
@@ -1397,7 +1401,7 @@ HUB_WITHOUT = {
     "off": {
         "AGENTBOX_SSHD": "sshd",
         "AGENTBOX_NETBIRD": "NetBird",
-        "AGENTBOX_LIFEOS": "LifeOS's background jobs run on agentbox-0 alone; LifeOS itself is installed",
+        "AGENTBOX_LIFEOS": "LifeOS's background jobs stay off (Andrew, 2026-12-23); LifeOS itself is installed",
         "TETHER_TSF": "the factory is built in, and on in one box only (FactoryInOneBox)",
     },
     # Set on both, to another value.
@@ -1417,7 +1421,7 @@ HUB_WITHOUT = {
         "/etc/agentbox/ssh": "sshd",
         "/var/run/secrets/agentbox-reader": "read-only kubectl",
     },
-    "init": {"tsf-bench-init": "only the box that takes the tickets has it", "lifeos-user-push": "the lifeos-user backup push"},
+    "init": {"tsf-bench-init": "only the box that takes the tickets has it"},
 }
 
 # The ticket-to-merge factory, as every satellite carries it (components/satellite): the settings of
@@ -1506,12 +1510,12 @@ PC_NAMESPACE = "agentbox-pc"
 PC_ENTRY = "k3s2/pc"
 SATELLITE = DEPLOY / "k8s/components/satellite"
 PC_ITEMS = {name: (item.replace("agentbox-hub-", "agentbox-pc-"), optional)
-            for name, (item, optional) in HUB_ITEMS.items() if item not in HUB_UNPREFIXED_ITEMS}
+            for name, (item, optional) in HUB_ITEMS.items() if item not in HUB_UNPREFIXED_ITEMS | HUB_MOVED_ITEMS}
 # What hub_differences may find between agentbox-hub's pod and agentbox-pc's: the name, the init
-# container with Andrew's personal LifeOS files, and that the factory is on here (components/factory-on,
+# containers with Andrew's personal LifeOS files, and that the factory is on here (components/factory-on,
 # the one named exception; FactoryOn below holds what it adds). Everything else is the same machine.
 PC_WITHOUT = {"env": set(), "off": set(), "changed": {"TETHER_SATELLITE_NAME", "TETHER_TSF"}, "mounts": set(),
-              "init": {"lifeos-user-copy"}}
+              "init": {"lifeos-user-copy", "lifeos-user-push"}}
 PERSONAL_LIFEOS = ("LIFEOS_USER_COPY", "lifeos-user-copy", "lifeos-user-readonly")
 
 
@@ -1567,7 +1571,7 @@ class HubInstance(unittest.TestCase):
 
     def test_takes_the_live_channel_image_like_k3s2s_live_overlay(self):
         comps = yaml.safe_load((HUB / "kustomization.yaml").read_text())["components"]
-        self.assertEqual(comps, ["../components/satellite", "../components/image-live"])
+        self.assertEqual(comps, ["../components/satellite", "../components/image-live", "lifeos-user-push"])
         self.assertEqual(self.c["image"], statefulset(build(LIVE))["spec"]["template"]["spec"]["containers"][0]["image"])
 
     # -- no collision --------------------------------------------------------------------
@@ -1699,8 +1703,8 @@ class HubInstance(unittest.TestCase):
 
     def test_one_container_and_nothing_a_satellite_has_no_use_for(self):
         self.assertEqual(self.c["name"], "agentbox")
-        # Exactly one: no tsf bench, no lifeos-user-push, no tether-mcp.
-        self.assertEqual([c["name"] for c in self.pod["initContainers"]], ["lifeos-user-copy"])
+        # Andrew's LifeOS files and nothing else: no tsf bench, no tether-mcp.
+        self.assertEqual([c["name"] for c in self.pod["initContainers"]], ["lifeos-user-copy", "lifeos-user-push"])
         # LiteLLM's address is the one thing of it here (New session's "LiteLLM (local models)", and
         # the factory's classifier, off); no key.
         objs = copy.deepcopy(self.objs)
@@ -1708,12 +1712,12 @@ class HubInstance(unittest.TestCase):
         for name in ("TETHER_LITELLM_URL", "TETHER_TSF_CLASSIFIER_URL"):
             env.remove({"name": name, "value": "https://litellm-proxy.lab.apj.dev"})
         text = yaml.safe_dump(objs)
-        for word in ("tether-mcp", "lifeos-user-push", "tsf-bench", "ssh-authorized-keys", "netbird", "litellm"):
+        for word in ("tether-mcp", "tsf-bench", "ssh-authorized-keys", "netbird", "litellm"):
             self.assertNotIn(word, text, word)
 
     # -- Andrew's LifeOS files (test_lifeos_user_copy.py runs the script) ------------------------
     def test_the_copy_is_the_push_containers_twin_with_a_read_only_key(self):
-        (copy_c,) = self.pod["initContainers"]
+        copy_c = self.pod["initContainers"][0]
         push = next(c for c in statefulset(build(LIVE))["spec"]["template"]["spec"]["initContainers"]
                     if c["name"] == "lifeos-user-push")
         for field in ("image", "securityContext", "resources"):
@@ -1731,6 +1735,40 @@ class HubInstance(unittest.TestCase):
         self.assertEqual(vols["runtime"]["emptyDir"]["medium"], "Memory")  # where the 0600 copy goes
         # The agent container never sees the key.
         self.assertNotIn("lifeos-user-readonly-key", {m["name"] for m in self.c["volumeMounts"]})
+
+    def test_the_hourly_push_is_agentbox_0s_and_runs_after_the_copy(self):
+        live = build(LIVE)
+        live_pod = statefulset(live)["spec"]["template"]["spec"]
+        copy_c, push = self.pod["initContainers"]  # in this order: the first start is the hand-over
+        self.assertEqual((copy_c["name"], push["name"]), ("lifeos-user-copy", "lifeos-user-push"))
+        self.assertEqual(by_name(push), by_name(next(c for c in live_pod["initContainers"] if c["name"] == push["name"])))
+        self.assertEqual(push["restartPolicy"], "Always")
+        vols, live_vols = ({v["name"]: v for v in p["volumes"]} for p in (self.pod, live_pod))
+        for name in ("lifeos-user-push-key", "lifeos-user-push-script"):
+            self.assertEqual(vols[name], live_vols[name], name)
+        self.assertIs(vols["lifeos-user-push-key"]["secret"]["optional"], True)
+        for key in (("ConfigMap", "agentbox-lifeos-user-push"), ("OnePasswordItem", "agentbox-lifeos-user-push")):
+            mine, theirs = keyed(self.objs)[key], keyed(live)[key]
+            for o in (mine, theirs):
+                o["metadata"].pop("namespace")
+            self.assertEqual(mine, theirs, key)
+        # Only the sidecar mounts the write key, and both containers use the same directory.
+        for c in (copy_c, self.c):
+            self.assertNotIn("lifeos-user-push-key", {m["name"] for m in c["volumeMounts"]})
+        scripts = [keyed(self.objs)["ConfigMap", f"agentbox-{n}"]["data"][f"{n.rsplit('-', 1)[1]}.sh"]
+                   for n in ("lifeos-user-copy", "lifeos-user-push")]
+        for script in scripts:
+            self.assertIn("{LIFEOS_USER_DIR:-/home/agent/.config/LIFEOS/USER}", script)
+
+    def test_the_background_jobs_stay_off(self):
+        self.assertEqual(self.env["AGENTBOX_LIFEOS"]["value"], "off")
+
+    def test_readme_says_how_the_files_are_kept_and_taken_out(self):
+        text = (DEPLOY / "README.md").read_text().split("**Andrew's personal LifeOS files are on this machine.**", 1)[1]
+        text = text.split("\n**The satellite's name.**", 1)[0]
+        for word in ("lifeos-user-push", "hub-remote-", "hub-local-", "lifeos-user-owner", "agentbox-lifeos-user-push",
+                     "LIFEOS_USER_COPY", "Every agent running here can read these files", "write key"):
+            self.assertIn(word, text)
 
     def test_only_this_overlay_copies_the_files(self):
         for overlay in (LIVE, LAB, PROD):
@@ -1763,7 +1801,7 @@ class HubInstance(unittest.TestCase):
 
     def test_readme_lists_what_is_left_out_on_purpose(self):
         text = (DEPLOY / "README.md").read_text().split("**Left out on purpose.**", 1)[1].split("\n\n**", 1)[0]
-        for word in ("ticket-to-merge", "lifeos-user backup push", "NetBird", "sshd", "read-only kubectl",
+        for word in ("ticket-to-merge", "background jobs", "NetBird", "sshd", "read-only kubectl",
                      "1Password token", "exe.dev key"):
             self.assertIn(word, text)
 
@@ -1801,9 +1839,11 @@ class HubInstance(unittest.TestCase):
         items = {o["metadata"]["name"]: o["spec"]["itemPath"] for o in by_kind(self.objs, "OnePasswordItem")}
         self.assertEqual(items, {n: f"vaults/HomeLab/items/{item}" for n, (item, _) in HUB_ITEMS.items()})
         live = {o["spec"]["itemPath"] for o in by_kind(build(LIVE), "OnePasswordItem")}
-        self.assertFalse(live & set(items.values()))  # not one item shared with the live instance
+        # Not one item shared with the live instance, but the one that moves here from it.
+        self.assertEqual(len(HUB_MOVED_ITEMS), 1)
+        self.assertEqual({p.removeprefix("vaults/HomeLab/items/") for p in live & set(items.values())}, HUB_MOVED_ITEMS)
         for path in items.values():
-            if path.removeprefix("vaults/HomeLab/items/") not in HUB_UNPREFIXED_ITEMS:
+            if path.removeprefix("vaults/HomeLab/items/") not in HUB_UNPREFIXED_ITEMS | HUB_MOVED_ITEMS:
                 self.assertTrue(path.startswith("vaults/HomeLab/items/agentbox-hub-"), path)
 
     def test_every_mounted_secret_has_its_item_and_optionality_as_documented(self):
@@ -1902,7 +1942,8 @@ class PcInstance(unittest.TestCase):
         # agentbox-hub's render with the listed differences made by hand is this one, less the factory
         # (components/factory-on, class FactoryOn).
         want = keyed(copy.deepcopy(self.hub))
-        for key in (("ConfigMap", "agentbox-lifeos-user-copy"), ("OnePasswordItem", "agentbox-lifeos-user-readonly")):
+        for key in (("ConfigMap", "agentbox-lifeos-user-copy"), ("OnePasswordItem", "agentbox-lifeos-user-readonly"),
+                    ("ConfigMap", "agentbox-lifeos-user-push"), ("OnePasswordItem", "agentbox-lifeos-user-push")):
             del want[key]
         for (kind, name), o in want.items():
             o["metadata"]["namespace"] = PC_NAMESPACE
@@ -1948,7 +1989,7 @@ class PcInstance(unittest.TestCase):
     # -- Andrew's personal files -------------------------------------------------------------------
     def test_none_of_andrews_personal_lifeos_files(self):
         text = yaml.safe_dump(self.objs)
-        for word in PERSONAL_LIFEOS:
+        for word in (*PERSONAL_LIFEOS, "lifeos-user-push"):
             self.assertNotIn(word, text)
         self.assertEqual([c["name"] for c in self.pod["initContainers"]], ["tsf-bench-init"])  # the factory's
         # Nor in what the two satellites share: only agentbox-hub adds them, none is taken out.
