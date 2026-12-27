@@ -549,7 +549,9 @@ The route passes every path of its one host. What each use was seen to need (0.1
 | Link from another machine | `/.well-known/t3/environment`, `/oauth/mcp/register`, `/oauth/mcp/decision`, `/oauth/mcp/token`, `/oauth/mcp/revoke`, `/mcp`; by the program's code also `/api/links/thread` and what is under it, to follow a thread |
 
 A link insists on https, and the MCP sign-in answers with the address it was asked at, so the proxy has to pass on
-the host name and `X-Forwarded-Proto`, as Traefik does.
+the host name and send `X-Forwarded-Proto: https`. For a web socket Traefik sends `wss` instead, which T3 Code does
+not take for https: it refuses the app's connection to `/ws` with 401 (`url_mismatch`), although pairing works. The
+route's middleware `t3code-forwarded-https` therefore sets `https` on every request.
 
 **Raise the version.** The app on the Mac updates itself, and app and server must speak the same protocol, so
 this pin has to follow: when the app says the server is behind, set `T3CODE_VERSION` and `T3CODE_SHA256` (its line

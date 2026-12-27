@@ -1470,7 +1470,7 @@ PC_EXTRA_ENV = {"AGENTBOX_CACHE_MAX_GB"}
 # T3 Code, on in agentbox-pc only. These objects, settings, mounts, volume and port and no others;
 # test_t3code.py pins what is in them.
 PC_T3CODE = {("ConfigMap", "t3code-policy"), ("Service", "t3code"), ("NetworkPolicy", "t3code-ingress"),
-             ("IngressRoute", "t3code")}
+             ("Middleware", "t3code-forwarded-https"), ("IngressRoute", "t3code")}
 PC_T3CODE_ENV = {"AGENTBOX_T3CODE", "AGENTBOX_T3CODE_ADDR", "AGENTBOX_T3CODE_URL"}
 PC_WITHOUT = {"env": set(), "off": set(), "changed": {"TETHER_SATELLITE_NAME"}, "mounts": set(),
               "init": {"lifeos-user-copy", "lifeos-user-push"}}
