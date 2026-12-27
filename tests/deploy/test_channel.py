@@ -36,7 +36,7 @@ class Key(unittest.TestCase):
         self.first = self.key()
 
     def git(self, *args):
-        subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True,
+        subprocess.run(["git", "-c", "commit.gpgsign=false", "-C", str(self.repo), *args], check=True, capture_output=True,
                        env={"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
                             "GIT_COMMITTER_EMAIL": "t@t", "PATH": "/usr/bin:/bin", "HOME": str(self.repo)})
 

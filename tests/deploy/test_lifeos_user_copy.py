@@ -73,7 +73,7 @@ class Repos(unittest.TestCase):
                        ".gitignore": "MEMORY/\n*.log\n"})
 
     def git(self, cwd, *args):
-        p = subprocess.run(["git", *map(str, args)], cwd=cwd, env={**os.environ, **GIT}, capture_output=True, text=True)
+        p = subprocess.run(["git", "-c", "commit.gpgsign=false", *map(str, args)], cwd=cwd, env={**os.environ, **GIT}, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         return p.stdout.strip()
 

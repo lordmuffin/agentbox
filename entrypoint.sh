@@ -1516,9 +1516,10 @@ PY
 # T3 Code reads its policy from this one path and runs with NO limits when the file is not there,
 # so the check here is what keeps a box without the mount from running it wide open.
 t3code_policy_ok() {
-  jq -e '.schemaVersion == 1 and .limits.connect == false
-         and (.limits.maxRuntimeMode | IN("approval-required", "auto-accept-edits", "auto"))' \
-    "$AGENTBOX_T3CODE_POLICY" >/dev/null 2>&1
+  # One JSON value, and the answer itself: for an empty file jq 1.6 prints nothing and ends with 0.
+  [[ $(jq -s 'length == 1 and (.[0] | .schemaVersion == 1 and .limits.connect == false
+              and (.limits.maxRuntimeMode | IN("approval-required", "auto-accept-edits", "auto")))' \
+         "$AGENTBOX_T3CODE_POLICY" 2>/dev/null) == true ]]
 }
 
 t3code_port_taken() {  # someone answers on the port, on the pod's address or on loopback
@@ -1563,6 +1564,7 @@ supervise_t3code() {  # <data dir>: run T3 Code in the foreground; restart it wh
           kill -TERM "$pid" 2>/dev/null || true
           for ((i = 0; i < AGENTBOX_T3CODE_STOP * 10; i++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
           kill -KILL "$pid" 2>/dev/null || true
+          { wait "$pid" || true; } 2>/dev/null  # collect it, or it stays as a zombie
           log "t3code stopped"
         fi; exit 0' TERM
   version=$(timeout 20 "$AGENTBOX_T3CODE_BIN" --version 2>/dev/null </dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.-]*' | head -n1) || version=unknown

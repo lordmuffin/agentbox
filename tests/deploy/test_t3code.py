@@ -5,6 +5,7 @@ What it is on the wire was tried once with the real program (README §T3 Code sa
 tests hold what this repository decides: off everywhere but agentbox-pc, every limit in the policy, no
 start without it, and the pairing link never in the pod's log.
 """
+import ctypes
 import fnmatch
 import json
 import os
@@ -275,8 +276,13 @@ class Shell(Fixture):
         self.fail(f"never: {what}\n{self.out.read_text()}")
 
     def refused(self, why, **env):
+        (self.tmp / "runs").unlink(missing_ok=True)  # another sub-test's start is not this one's
         p = self.start("start_t3code; wait", **env)
-        self.assertEqual(p.wait(timeout=20), 0)
+        try:
+            self.assertEqual(p.wait(timeout=20), 0)
+        except subprocess.TimeoutExpired:
+            self.reap(p)
+            self.fail(f"it was started:\n{self.out.read_text()}")
         self.assertIn(why, self.out.read_text())
         self.assertFalse((self.tmp / "runs").exists())
 
@@ -293,7 +299,8 @@ class Shell(Fixture):
 
     def test_not_without_a_policy_that_turns_both_off(self):
         good = json.loads(POLICY.read_text())
-        bad = [None, "", "{", "[]", "{}"]
+        # Empty: jq 1.6 and older end with 0 for it, even with -e. Two: only one of them may be in force.
+        bad = [None, "", "\n", "{", "[]", "{}", "true", json.dumps(good) * 2, json.dumps([good])]
         for change in ({"maxRuntimeMode": "full-access"}, {"maxRuntimeMode": None}, {"maxRuntimeMode": "new-mode"},
                        {"connect": True}, {"connect": None}, {"connect": "false"}):
             bad.append(json.dumps({**good, "limits": {**good["limits"], **change}}))
@@ -408,6 +415,11 @@ class Shell(Fixture):
             self.assertRegex(line, r"^agentbox: t3code ")
 
     def shut_down(self):
+        # Orphans come to this process, which does not collect them, as in a container whose PID 1 does
+        # not: a T3 Code that the entrypoint killed and did not wait for stays there as a zombie.
+        libc = ctypes.CDLL(None, use_errno=True)
+        self.assertEqual(libc.prctl(36, 1, 0, 0, 0), 0)  # PR_SET_CHILD_SUBREAPER
+        self.addCleanup(libc.prctl, 36, 0, 0, 0, 0)
         p = self.start("trap shutdown TERM; start_t3code; sleep 60 & wait $!")
         self.until((self.tmp / "pid").exists, "started")
         pid = int((self.tmp / "pid").read_text())

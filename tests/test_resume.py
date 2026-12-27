@@ -186,7 +186,7 @@ class GitFallbackTest(TreeCase):
     def test_real_git_worktree_resolved_without_or_with_git(self):
         src = self.home / "git" / "repo"
         src.mkdir(parents=True)
-        g = ["git", "-c", "user.email=a@b", "-c", "user.name=a"]
+        g = ["git", "-c", "user.email=a@b", "-c", "user.name=a", "-c", "commit.gpgsign=false"]
         subprocess.run(g + ["init", "-q", "-b", "main", str(src)], check=True)
         subprocess.run(g + ["-C", str(src), "commit", "-q", "--allow-empty", "-m", "i"], check=True)
         wt = self.root / "repo" / "feat-x"
@@ -201,7 +201,7 @@ class GitFallbackTest(TreeCase):
     def test_git_fallback_when_dotgit_is_unreadable(self):
         src = self.home / "git" / "repo2"
         src.mkdir(parents=True)
-        g = ["git", "-c", "user.email=a@b", "-c", "user.name=a"]
+        g = ["git", "-c", "user.email=a@b", "-c", "user.name=a", "-c", "commit.gpgsign=false"]
         subprocess.run(g + ["init", "-q", "-b", "main", str(src)], check=True)
         subprocess.run(g + ["-C", str(src), "commit", "-q", "--allow-empty", "-m", "i"], check=True)
         wt = self.root / "repo2" / "feat-y"
