@@ -502,7 +502,9 @@ other environment variable, so the phone approval stays the only way in through 
 ## Bumping
 
 1. Change the pin and its sha256 in the `Dockerfile`, or change the scripts. The pull request
-   runs the unit tests once (`test.yml`); nothing is built until it merges.
+   runs the unit tests once (`test.yml`); nothing is built until it merges. A stage that
+   downloads with curl needs `COPY curlrc /root/.curlrc` before it (or in a stage it is built
+   from), which makes curl retry a dropped download; `tests/test_image.py` checks this.
 2. Merge to `main`. `build.yml` runs the unit tests, builds with the registry cache (a bump of
    tetherd or herd leaves the npm install layer cached), pushes `sha-<7>` and moves `deploy/lab`
    to it.
