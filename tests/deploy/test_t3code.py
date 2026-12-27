@@ -182,11 +182,22 @@ class Deployed(unittest.TestCase):
         self.assertEqual(route["spec"], {
             "entryPoints": ["websecure"],
             "routes": [{"match": f"Host(`{HOST}`)", "kind": "Rule",
-                        "middlewares": [{"name": "whitelist-auth", "namespace": "traefik"}],
+                        # The address list first; the second is the box's own, so it names no namespace.
+                        "middlewares": [{"name": "whitelist-auth", "namespace": "traefik"},
+                                        {"name": "t3code-forwarded-https"}],
                         "services": [{"name": "t3code", "port": 3773}]}],
             "tls": {"secretName": "lab-apj-dev-tls"}})
         self.assertEqual(self.env["AGENTBOX_T3CODE_URL"]["value"], f"https://{HOST}")
         self.assertNotIn(".invalid", json.dumps(self.objs))  # the component's own host, never applied
+
+    def test_a_web_socket_reaches_t3_code_marked_https(self):
+        # Traefik marks one wss. T3 Code takes only "https" for https, and would refuse the app's
+        # signature, which is for https://<host>/ws. This header and no other.
+        (mw,) = base.by_kind(self.objs, "Middleware")
+        self.assertEqual(mw["apiVersion"], "traefik.io/v1alpha1")
+        self.assertEqual(mw["metadata"], {"name": "t3code-forwarded-https", "namespace": base.PC_NAMESPACE})
+        self.assertEqual(mw["spec"], {"headers": {"customRequestHeaders": {"X-Forwarded-Proto": "https"}}})
+        self.assertEqual(self.one("IngressRoute")["metadata"]["namespace"], mw["metadata"]["namespace"])
 
     def test_the_certificate_never_gets_into_the_pod(self):
         self.assertNotIn("lab-apj-dev-tls", json.dumps(self.pod))

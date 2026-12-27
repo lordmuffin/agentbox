@@ -35,13 +35,26 @@ spec:
       ports:
         - {protocol: TCP, port: 3773}
 ---
+# Traefik marks a web socket X-Forwarded-Proto: wss. T3 Code takes only "https" for https, so it would
+# read the app's signed address, https://<host>/ws, as http://<host>/ws and answer 401 (url_mismatch).
+# The route below is https only, so "https" is true of all that passes here.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: t3code-forwarded-https
+spec:
+  headers:
+    customRequestHeaders:
+      X-Forwarded-Proto: "https"
+---
 # external-dns makes the DNS record from the annotations: there is no wildcard for *.lab.apj.dev.
 # whitelist-auth is the platform's (homelab-gitops apps/networking/traefik-kustomize/auth); Traefik
 # allows a middleware of another namespace (allowCrossNamespace). It lets in the home network, the
 # tailnet and NetBird. NetBird's traffic arrives from the pod network, so that range cannot be
 # taken out, and with it every pod in the cluster passes. T3 Code's own pairing is the lock.
-# Traefik passes a web socket on by itself. One route, one host, every path; README §T3 Code lists the
-# paths each use needs. Another address is another entry in `routes`, with middlewares of its own.
+# Traefik passes a web socket on by itself; only its X-Forwarded-Proto needs t3code-forwarded-https.
+# One route, one host, every path; README §T3 Code lists the paths each use needs. Another address is
+# another entry in `routes`, with middlewares of its own, that one among them.
 apiVersion: traefik.io/v1alpha1
 kind: IngressRoute
 metadata:
@@ -61,6 +74,7 @@ spec:
       middlewares:
         - name: whitelist-auth
           namespace: traefik
+        - name: t3code-forwarded-https
       services:
         - name: t3code
           port: 3773
