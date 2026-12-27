@@ -29,6 +29,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 DOCKERFILE = ROOT / "Dockerfile"
 VERSION = ROOT / "VERSION"
+CURLRC = ROOT / "curlrc"
 ENTRYPOINT = ROOT / "entrypoint.sh"
 WORKFLOW = ROOT / ".forgejo/workflows/build.yml"
 TESTS = ROOT / ".forgejo/workflows/test.yml"
@@ -154,6 +155,29 @@ class Dockerfile(unittest.TestCase):
         self.assertRegex(text, r"ARG HOMELAB_GITOPS_REF=[0-9a-f]{40}\n")
         # The build bounds each attempt with `timeout`, so allow a wrapper between the env and the script.
         self.assertRegex(text, r"TDD_PREBAKED=/opt/homelab-test-env (?:timeout \d+ )?scripts/tdd/prebake\.sh")
+
+    def test_every_curl_download_retries(self):
+        # One dropped download (curl exit 92, a broken HTTP/2 stream) used to fail the whole build.
+        settings = [line.strip() for line in CURLRC.read_text().splitlines()]
+        self.assertIn("retry-all-errors", settings)  # plain retry does not cover exit 92
+        for name in ("retry", "retry-delay", "connect-timeout", "speed-limit", "speed-time"):
+            self.assertTrue(any(re.fullmatch(name + r" = [1-9]\d*", s) for s in settings), name)
+        has_curlrc, stage, downloads = {}, None, 0  # stage name -> has the file by now
+        for word, args in self.ins:
+            if word == "FROM":
+                stage = args.split()[-1]
+                has_curlrc[stage] = has_curlrc.get(args.split()[0], False)
+            elif word == "COPY" and args == "curlrc /root/.curlrc":
+                has_curlrc[stage] = True
+            elif word == "RUN":
+                # curl as a command: at the start, or after a shell operator, not a package name.
+                for cmd in re.findall(r"(?:^|[;&|(])\s*(curl\s[^;&|]*)", args):
+                    downloads += 1
+                    self.assertTrue(has_curlrc[stage], f"stage {stage} has no curlrc: {cmd}")
+                    # Only a file named by curl itself is emptied before a retry.
+                    self.assertRegex(cmd, r"^curl -fsSLo \S+ ", cmd)
+        self.assertGreater(downloads, 0)
+        self.assertFalse(has_curlrc[stage], "the final image must not carry the build's curlrc")
 
     def test_tests_and_ci_stay_out_of_the_image(self):
         ignore = (ROOT / ".dockerignore").read_text().split()
@@ -1419,6 +1443,7 @@ class BuildWorkflow(unittest.TestCase):
         m = re.search(r"buildkit-(v[\d.]+)\.linux-amd64\.tar\.gz", self.text)
         self.assertTrue(m)
         self.assertRegex(self.text, rf"[0-9a-f]{{64}}  buildkit-{re.escape(m[1])}\.linux-amd64")
+        self.assertIn("curl -K curlrc -fsSLO https://github.com/moby/buildkit/", self.text)
 
 
 class ReleaseWorkflow(unittest.TestCase):

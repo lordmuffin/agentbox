@@ -13,6 +13,9 @@
 # /usr/local and /opt, and first-run setup of $HOME is the entrypoint's job.
 # apt packages come from trixie (and PGDG, for PostgreSQL 16 only) as of the build; the
 # base digest pins the rest. Every Debian FROM is the same digest (debian base-image in §Decisions).
+#
+# A stage that downloads with curl first copies `curlrc` to /root/.curlrc, so one dropped
+# download is retried instead of failing the build. Stages built FROM it inherit the file.
 
 # --- node: Node, shipped in the final image. Its own stage so the final image's npm install
 # (which needs only node) doesn't rerun when any of the other downloads changes.
@@ -22,6 +25,7 @@ ARG NODE_SHA256=d28a96af6c38596f6d9d97c0ee531c13d238d757742387d1928de822d959e997
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl xz-utils \
  && rm -rf /var/lib/apt/lists/*
+COPY curlrc /root/.curlrc
 WORKDIR /dl
 RUN curl -fsSLo node.txz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" \
  && echo "${NODE_SHA256}  node.txz" | sha256sum -c - \
@@ -94,6 +98,7 @@ ARG JDK_SHA256=8b9b611d917e3dfd8419d3566b5949226f69b052fed7e109c1368add1dfe8711
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl libatomic1 unzip xz-utils \
  && rm -rf /var/lib/apt/lists/*
+COPY curlrc /root/.curlrc
 WORKDIR /dl
 RUN curl -fsSLo go.tgz "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
  && echo "${GO_SHA256}  go.tgz" | sha256sum -c - \
@@ -249,9 +254,10 @@ RUN --mount=type=secret,id=forgejo_read_token,required=true \
  && git -c http.extraHeader="$auth" clone --quiet "$SOURCE_BASE/homelab-gitops.git" homelab-gitops \
  && git -C homelab-gitops -c advice.detachedHead=false checkout --quiet "${HOMELAB_GITOPS_REF}"
 WORKDIR /src/homelab-gitops
-# install-tools.sh has no curl timeout, so one stalled GitHub release download hangs the
-# build for 300s and fails it (exit 28). Bound each attempt and retry: a finished tool is
-# skipped on the next pass (its sha256 is already recorded), so a retry resumes, not restarts.
+# install-tools.sh sets no curl timeout or retry of its own; its curl reads the .curlrc this
+# stage inherits from toolchains. The loop still bounds each pass, pip's downloads included: a
+# finished tool is skipped on the next pass (its sha256 is already recorded), so a retry
+# resumes, not restarts.
 RUN for attempt in 1 2 3 4; do \
       TDD_PREBAKED=/opt/homelab-test-env timeout 120 scripts/tdd/prebake.sh && exit 0; \
       echo "prebake attempt $attempt failed; retrying" >&2; sleep 5; \
@@ -335,6 +341,7 @@ ARG PGDG_FINGERPRINT=B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl gnupg \
  && rm -rf /var/lib/apt/lists/*
+COPY curlrc /root/.curlrc
 RUN export GNUPGHOME="$(mktemp -d)" \
  && curl -fsSLo /tmp/pgdg.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc \
  && fprs="$(gpg --batch --with-colons --show-keys /tmp/pgdg.asc | awk -F: '$1 == "pub" { p = 1; next } p && $1 == "fpr" { print $10; p = 0 }')" \
