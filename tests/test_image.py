@@ -170,14 +170,26 @@ class Dockerfile(unittest.TestCase):
             elif word == "COPY" and args == "curlrc /root/.curlrc":
                 has_curlrc[stage] = True
             elif word == "RUN":
-                # curl as a command: at the start, or after a shell operator, not a package name.
-                for cmd in re.findall(r"(?:^|[;&|(])\s*(curl\s[^;&|]*)", args):
+                # curl as a command: at the start, or after a shell operator or `do`, not a package name.
+                for cmd in re.findall(r"(?:^|[;&|(]|\b(?:do|then)\s)\s*(curl\s[^;&|]*)", args):
                     downloads += 1
                     self.assertTrue(has_curlrc[stage], f"stage {stage} has no curlrc: {cmd}")
+                    if " -C - " in cmd:  # fj's own resume loop, checked in the next test
+                        continue
                     # Only a file named by curl itself is emptied before a retry.
                     self.assertRegex(cmd, r"^curl -fsSLo \S+ ", cmd)
         self.assertGreater(downloads, 0)
         self.assertFalse(has_curlrc[stage], "the final image must not carry the build's curlrc")
+
+    def test_fj_resumes_in_a_run_of_its_own(self):
+        # Codeberg cancelled three tries in a row in one build, so a retry must not start from byte 0.
+        runs = [a for w, a in self.ins if w == "RUN" and "codeberg.org" in a]
+        self.assertEqual(len(runs), 1)
+        run = runs[0]
+        self.assertEqual(len(re.findall(r"\bcurl\s", run)), 1, "fj shares its RUN with another download")
+        self.assertRegex(run, r"^for attempt in [\d ]+; do\s+curl --retry 0 -C - -fsSLo fj\.tgz \S+ && break;")
+        # Checked after the loop, whichever way it ended, and before unpacking.
+        self.assertRegex(run, r'done;\s+echo "\$\{FJ_SHA256\}  fj\.tgz" \| sha256sum -c -\s+&& tar -xzf fj\.tgz ')
 
     def test_tests_and_ci_stay_out_of_the_image(self):
         ignore = (ROOT / ".dockerignore").read_text().split()

@@ -106,9 +106,6 @@ RUN curl -fsSLo go.tgz "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
  && mkdir -p /out/bin \
  && curl -fsSLo /out/bin/herdr "https://github.com/herdrdev/herdr/releases/download/v${HERDR_VERSION}/herdr-linux-x86_64" \
  && echo "${HERDR_SHA256}  /out/bin/herdr" | sha256sum -c - \
- && curl -fsSLo fj.tgz "https://codeberg.org/forgejo-contrib/forgejo-cli/releases/download/v${FJ_VERSION}/forgejo-cli-x86_64-linux.tar.gz" \
- && echo "${FJ_SHA256}  fj.tgz" | sha256sum -c - \
- && tar -xzf fj.tgz -C /out/bin fj \
  && curl -fsSLo /out/bin/forgejo-mcp "https://github.com/raohwork/forgejo-mcp/releases/download/v${FORGEJO_MCP_VERSION}/forgejo-mcp.linux.amd64" \
  && echo "${FORGEJO_MCP_SHA256}  /out/bin/forgejo-mcp" | sha256sum -c - \
  && curl -fsSLo agy.tgz "https://storage.googleapis.com/antigravity-public/antigravity-cli/${AGY_VERSION}-${AGY_BUILD}/linux-x64/cli_linux_x64.tar.gz" \
@@ -142,6 +139,19 @@ RUN curl -fsSLo go.tgz "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
  && echo "${KUBECONFORM_SHA256}  kubeconform.tgz" | sha256sum -c - \
  && tar -xzf kubeconform.tgz -C /out/bin kubeconform \
  && chmod 0755 /out/bin/* \
+ && rm -rf /dl/*
+# fj on its own, so a failure here does not redo the downloads above. In the build of 0.4.77
+# codeberg.org cancelled three tries in a row (curl exit 92), the first after about 38 seconds,
+# so starting over can fail the same way again. Each pass resumes where the last one stopped
+# (-C -); --retry 0 because curl's own retry would throw away what that pass got. The sha256 of
+# the joined file decides.
+RUN for attempt in 1 2 3 4 5 6 7 8; do \
+      curl --retry 0 -C - -fsSLo fj.tgz "https://codeberg.org/forgejo-contrib/forgejo-cli/releases/download/v${FJ_VERSION}/forgejo-cli-x86_64-linux.tar.gz" && break; \
+      echo "fj attempt $attempt stopped at $(stat -c %s fj.tgz 2>/dev/null || echo 0) bytes" >&2; sleep 5; \
+    done; \
+    echo "${FJ_SHA256}  fj.tgz" | sha256sum -c - \
+ && tar -xzf fj.tgz -C /out/bin fj \
+ && chmod 0755 /out/bin/fj \
  && rm -rf /dl/*
 # The JDK's tag is jdk-<version> and its file name uses _ for the +. lib/src.zip (the JDK's
 # own sources, 50 MB) is for IDEs; jmods stays, because the Android Gradle plugin runs jlink.
