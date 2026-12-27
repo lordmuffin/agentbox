@@ -328,24 +328,7 @@ spec:
         - name: TETHER_OVERLAP_INTERVAL
           value: 5m
         - name: TETHER_TSF
-          value: "true"
-        - name: TETHER_TSF_FROM_HUB
-          value: "true"
-        - name: TETHER_TSF_REPOS
-          value: lordmuffin/tether=/home/agent/git/tether
-        - name: TETHER_TSF_ALLOW_PR
-          value: "1"
-        - name: TETHER_TSF_FORGE_URL
-          value: https://git.apj.dev
-        - name: TETHER_TSF_FORGE_TOKEN_FILE
-          value: /run/secrets/agentbox/tsf-forge-token/token
-        - name: TETHER_TSF_MAX_RUNS
-          value: "1"
-        - name: TETHER_TSF_BUILD_CMD
-          value: '["sh","-c","exec claude -p --permission-mode acceptEdits --allowedTools
-            ''Bash(git:*)'' ''Bash(make:*)'' ''Bash(go:*)'' ''Bash(npm:*)'' ''Bash(ls:*)''
-            ''Bash(cat:*)'' ''Bash(head:*)'' ''Bash(tail:*)'' ''Bash(grep:*)'' ''Bash(rg:*)''
-            ''Bash(wc:*)'' ''Bash(pwd)'' ''Bash(diff:*)'' ''Bash(tree:*)'' < \"$1\"","tsf-build","{prompt_file}"]'
+          value: "false"
         - name: NODE_OPTIONS
           value: --max-old-space-size=3072
         - name: GOMAXPROCS
@@ -393,9 +376,6 @@ spec:
         volumeMounts:
         - mountPath: /run/secrets/agentbox/tether-hub
           name: tether-hub
-          readOnly: true
-        - mountPath: /run/secrets/agentbox/tsf-forge-token
-          name: tsf-forge-token
           readOnly: true
         - mountPath: /home/agent
           name: home
@@ -555,14 +535,6 @@ spec:
             path: secret
           optional: true
           secretName: agentbox-tether-hub-secret
-      - name: tsf-forge-token
-        secret:
-          defaultMode: 256
-          items:
-          - key: token
-            path: token
-          optional: true
-          secretName: agentbox-tsf-forge-token
       - emptyDir:
           sizeLimit: 8Gi
         name: tmp
@@ -820,11 +792,3 @@ metadata:
   namespace: agentbox-hub
 spec:
   itemPath: vaults/HomeLab/items/agentbox-hub-tether-hub-secret
----
-apiVersion: onepassword.com/v1
-kind: OnePasswordItem
-metadata:
-  name: agentbox-tsf-forge-token
-  namespace: agentbox-hub
-spec:
-  itemPath: vaults/HomeLab/items/agentbox-tsf-forge-token

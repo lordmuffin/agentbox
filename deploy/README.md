@@ -17,7 +17,7 @@ deploy/
   flux/k3s2/pc/      entry: Kustomization agentbox-pc -> k8s/agentbox-pc    (the third, on the gaming PC)
   k8s/base/          every namespaced object, no namespace
   k8s/components/    kubectl-readonly, alerts (k3s2 only); image-live, image-lab (the channel pins);
-                     satellite (what agentbox-hub and agentbox-pc share, the ticket-to-merge factory included)
+                     satellite (what agentbox-hub and agentbox-pc share)
   k8s/agentbox/      k3s2, live channel
   k8s/agentbox-lab/  k3s2, lab channel: the same instance, the lab image
   k8s/agentbox-prod/ prod, live channel; values.yaml and egress.yaml hold every prod difference
@@ -75,7 +75,6 @@ and emptying it is always safe: README §Build cache says how, and how its size 
 | the hourly backup of Andrew's LifeOS files (sidecar `lifeos-user-push`), **on agentbox-hub only** | it owns those files (below) |
 | optional Anthropic API key | otherwise a login made in the pod |
 | the Go and npm caches, on a claim instead of an emptyDir | the first Go build after a restart took over 10 minutes |
-| the ticket-to-merge factory, **on**, with its runs from the hub (`TETHER_TSF`, `TETHER_TSF_FROM_HUB`), and its forge token | every box does the factory's work; the hub takes the tickets (§The factory) |
 | the PDB, the PriorityClass | a drain does not evict a turn mid-flight, as on the live instance |
 
 | Dropped | Why |
@@ -83,8 +82,7 @@ and emptying it is always safe: README §Build cache says how, and how its size 
 | proxy listener (`TETHER_PROXY_*`, port 7443, readiness probe, Service, ingress policy, `tetherd-server-tls` volume and Reloader annotation, `POD_IP`) | the satellite dials out, the hub reaches it over that stream |
 | `TETHER_TENANCY=multi`, seal key, app sign-in (`TETHER_APP_*`, session key), `TETHER_ALLOWED_USERS`, VAPID key | hub-only; a satellite is never multi and the hub signs people in and pushes |
 | `TETHER_SATELLITES` and the `andrew-gamingpc` item | a tetherd is never both hub and satellite; this is the hub's list |
-| the factory's webhook secret and its classifier (URL, model, key) | the hub takes the webhook and classifies (§The factory) |
-| the replay bench (`TETHER_TSF_BENCH_REPO`, its init container) | on agentbox-pc only (`k8s/agentbox-pc/tsf-bench/`) |
+| the ticket-to-merge factory: switched off (`TETHER_TSF=false`), its other settings, webhook secret, classifier, forge token and replay bench gone | Andrew chose a slimmer Tether without it on 2026-12-24 (§The factory) |
 | `TETHER_ARENA` | the arena is Andrew's experiment. The `tether` MCP server (`tetherd mcp`) is no longer tied to the arena: the entrypoint registers it whenever tetherd starts, so this pod has it |
 | suggestions, Jev and the litellm key | features of the tetherd that serves the PWA |
 | sshd, the authorized-keys ConfigMap, `agentbox-ssh-pc` ServiceAccount/Role/RoleBinding | no PC ssh path |
@@ -95,8 +93,7 @@ and emptying it is always safe: README §Build cache says how, and how its size 
 
 **Left out on purpose.** An agent session should find the same setup here as on agentbox-0.
 These are access rights or jobs, not setup, so this machine does without them: the
-ticket-to-merge factory's webhook and classifier (the hub has them; the runs are done here) and its
-replay bench, LifeOS's background jobs, NetBird, sshd, read-only kubectl,
+ticket-to-merge factory (off in every box), LifeOS's background jobs, NetBird, sshd, read-only kubectl,
 the 1Password token (`tetherd secret`) and the exe.dev key. `HUB_WITHOUT` in
 `tests/deploy/test_agentbox.py` holds the full list, hub-only settings included, and a test
 fails when the overlay drops or turns off anything else.
@@ -166,10 +163,9 @@ secret exists the entrypoint logs "satellite off" and runs a plain tetherd.
 
 ### Secrets and 1Password items for agentbox-hub
 
-Each item is its own, prefixed `agentbox-hub-`, in vault HomeLab. Three are not. Two are named in
+Each item is its own, prefixed `agentbox-hub-`, in vault HomeLab. Two are not, both named in
 homelab-gitops `docs/lifeos-user-backup.md`: the read-only `lifeos-user-readonly-deploy-key`, and
-`agentbox-lifeos-user-push`, which is agentbox-0's own and moves here with the backup. The third is the
-factory's `agentbox-tsf-forge-token`, agentbox-0's too and the same in every box. No other item is
+`agentbox-lifeos-user-push`, which is agentbox-0's own and moves here with the backup. No other item is
 shared with the live instance. Items are made by hand (nothing here creates them).
 
 | Item (field) | Secret in `agentbox-hub` | Required | Value |
@@ -182,7 +178,6 @@ shared with the live instance. Items are made by hand (nothing here creates them
 | `agentbox-hub-anthropic-api-key` (`credential`) | `agentbox-anthropic-api-key` | no | new, or none: a subscription login made once in the pod |
 | `lifeos-user-readonly-deploy-key` (`private-key`) | `agentbox-lifeos-user-readonly` | no, without it: LifeOS's blank files | **new** SSH key, public half a **read-only** deploy key on `lordmuffin/lifeos-user`; never the key of the hourly push |
 | `agentbox-lifeos-user-push` (`private-key`) | `agentbox-lifeos-user-push` | no, without it: no backup | already there, nothing to make: the **write** deploy key agentbox-0's push used |
-| `agentbox-tsf-forge-token` (`token`) | `agentbox-tsf-forge-token` | no, without it: the factory's runs open no pull request | already there, nothing to make (§The factory) |
 
 No NetBird item, litellm key, op service account, VAPID, seal or app-session key.
 `PLATFORM-HANDOFF.md` §Hub instance has the same list with the platform side.
@@ -201,8 +196,7 @@ and drops, its egress and its saved builds holds here, and a test fails on any d
 | | agentbox-hub | agentbox-pc |
 |---|---|---|
 | Node | `lxc-k3s2-agent-a`, on the critical-stateful allowlist | `andrew-gamingpc`, deliberately not on it (a written exception, homelab-gitops `docs/node-scheduling.md`) |
-| Requests, limits | 250m/3Gi, 4 CPU/10Gi | 2 CPU/3Gi, 8 CPU/12Gi. The request keeps the sessions' share beside up to six Forgejo runners with 4 CPUs each; the limit has room for a factory run beside two sessions, which agentbox-hub's has not (§The factory) |
-| The factory's replay bench | none | on (`k8s/agentbox-pc/tsf-bench/`). The factory itself is the same on both |
+| Requests, limits | 250m/3Gi, 4 CPU/10Gi | 2 CPU/3Gi, 8 CPU/12Gi. The request keeps the sessions' share beside up to six Forgejo runners with 4 CPUs each; the limit was sized for a factory run beside two sessions, and stays (§The factory) |
 | Home, saved builds | 40Gi, 20Gi | 20Gi, 15Gi (`AGENTBOX_CACHE_MAX_GB=15`): the disk is shared with games |
 | Name at the hub | `agentbox-hub` | `agentbox-pc`, in the hub's own `TETHER_SATELLITES` |
 | LifeOS personal files | Andrew's, owned and backed up there | LifeOS's blank ones; nothing about Andrew's is in this overlay |
@@ -224,7 +218,7 @@ start and a clone. Keep nothing here that exists nowhere else.
 ### 1Password items for agentbox-pc
 
 Each is its own, prefixed `agentbox-pc-`, in vault HomeLab, made by hand; none is shared with
-agentbox-hub or the live instance, except the factory's forge token (§The factory). Secret names and fields are as for agentbox-hub.
+agentbox-hub or the live instance. Secret names and fields are as for agentbox-hub.
 
 | Item (field) | Required | Value |
 |---|---|---|
@@ -234,80 +228,33 @@ agentbox-hub or the live instance, except the factory's forge token (§The facto
 | `agentbox-pc-forgejo-token` (`token`) | yes | a new token |
 | `agentbox-pc-git-ssh` (`private-key`) | not for the pod, but make it before the first start: without it, no git over ssh, so no push that way | **new** key (an SSH Key item, field `private key`), public half added in Forgejo with write access |
 | `agentbox-pc-anthropic-api-key` (`credential`) | no | new, or none: a login made once in the pod |
-| `agentbox-tsf-forge-token` (`token`) | no, without it: the factory's runs open no pull request | already there, nothing to make; the same item in every box |
 
-## The factory: tickets to pull requests
+## The factory: off
 
-Tether's ticket-to-merge pipeline (TSF, tether `docs/tsf.md`, "One factory over every machine"). **One
-factory over every box:** the Tether hub takes Forgejo's webhook, classifies the ticket and keeps it in a
-line. It gives the ticket to a connected box with room: the one with the fewest runs, then the lowest
-load. There Claude builds it in a worktree of its own, and Andrew gets one approval on the phone. It never
-merges: `TETHER_TSF_ALLOW_MERGE` is unset.
+Tether's ticket-to-merge pipeline (TSF, tether `docs/tsf.md`) is **off in every box**, `agentbox-hub` and
+`agentbox-pc`, since the first release after 2026-12-24. That day Andrew chose a slimmer Tether without it.
+Until that release `agentbox-pc` had it on. Pull request #213, which switched it on in both boxes with the runs
+from the hub, was merged but not released before this.
 
-- **On in every box**, `agentbox-hub` and `agentbox-pc`, with the same settings
-  (`k8s/components/satellite/`): `TETHER_TSF`, `TETHER_TSF_FROM_HUB`, the repositories, the build command,
-  the forge, one run at a time. A new box on that component has the factory from its first day.
-- **No box takes a webhook.** There is no listener, Service, webhook secret or classifier key on a box; both
-  secrets are the hub's (homelab-gitops). A test fails on any of them, and on a second box that takes tickets
-  without the hub: two such boxes could start the same run twice.
-- **No room, or no box connected: the ticket waits in the hub's line.** When a box goes away during a run,
-  the hub starts the ticket again on another box after 30 minutes, or asks a person when the run may already
-  have acted. So the PC may sleep, be off or play games.
+- `k8s/components/satellite/satellite.yaml` sets `TETHER_TSF` to `"false"` and deletes the factory's other
+  settings. **Do not take that line out to tidy up:** `k8s/base/` still says `1`, for agentbox-0's old
+  overlays, and that would come through. A test fails when any part of the factory is back in a box.
+- `entrypoint.sh` still has the factory's code. With `TETHER_TSF` off it also drops `TETHER_TSF_FROM_HUB` and
+  `TETHER_TSF_BENCH_REPO`, because tetherd refuses to start on either of them alone. For the second it logs
+  `tetherd tsf bench off: the factory is off (TETHER_TSF)`.
+- The forge token `agentbox-tsf-forge-token` is in no box any more. The 1Password item stays. Merging
+  (next section) uses another token and is not touched.
+- `agentbox-pc` keeps its limits, 8 CPU and 12Gi, which were sized for a run beside two sessions. A limit
+  reserves nothing.
+- Nothing on the boxes' disks is deleted. agentbox-pc's throwaway clone `~/git/tsf-bench` may be removed by hand.
+- `~/git/tether` is an ordinary checkout now. The two git lines it needed for the factory (the global `insteadOf`
+  for git.apj.dev and the origin on `https://git.apj.dev`) are no longer needed for it, and a new box does not
+  get them. Where they are set they do no harm. Undo both or neither: with that origin and no `insteadOf`,
+  sessions there can no longer fetch or push.
 
-**What the entrypoint logs at start** (`kubectl logs agentbox-0 -c agentbox`):
-
-| Line | Meaning |
-|---|---|
-| `tetherd tsf on (runs from the hub)` | as it should be |
-| `tetherd tsf off: runs come from the hub, and this box is no satellite ...` | no usable hub secret: the box starts, without the factory |
-| `tetherd tsf pull requests off: no forge token at ...` | 1Password item `agentbox-tsf-forge-token` (field `token`) is missing: a run ends ready for review. It is agentbox-0's own item, the same in every box |
-| `tetherd tsf: no checkout at ...` or `... is on git-ssh.apj.dev ...` | the clone below is missing or has the wrong origin |
-
-### The clone each box needs, once
-
-By hand, before the first run: sign Claude in, and clone tether to `~/git/tether`. Nothing makes that clone,
-and a run fails without it. Its `remote.origin.url` must be on `git.apj.dev`: tetherd opens no pull request
-from a checkout whose origin is `git-ssh.apj.dev`. Check it, for the other box with `-n agentbox-pc`:
-
-```sh
-kubectl -n agentbox-hub exec agentbox-0 -c agentbox -- git -C /home/agent/git/tether config --get remote.origin.url
-```
-
-It must say `https://git.apj.dev/lordmuffin/tether.git`. When there is no checkout, first run, in the pod:
-
-```sh
-git clone ssh://git@git-ssh.apj.dev/lordmuffin/tether.git ~/git/tether
-```
-
-Then, in the pod, **both** lines, in this order:
-
-```sh
-git config --global url."ssh://git@git-ssh.apj.dev/".insteadOf "https://git.apj.dev/"
-git -C ~/git/tether remote set-url origin https://git.apj.dev/lordmuffin/tether.git
-```
-
-The first keeps fetch and push working. The boxes have no https login for git, so with the second line alone
-every session in this checkout and its worktrees could no longer fetch or push, and a run would start from
-old code. With it git still goes over ssh, with the box's own key, which therefore needs write access to the
-repository. It must be the global setting: tetherd does not push from a repository that has such a line in
-its own `.git/config`.
-
-### Size
-
-One run at a time on each box (`TETHER_TSF_MAX_RUNS=1`). `agentbox-pc` has room for a run beside two sessions.
-**`agentbox-hub` has not**: two sessions fill its 4 CPUs and 10Gi (measured 2026-12-23). A third agent there
-makes all of them slower, and at 10Gi the kernel ends the whole container, sessions and tetherd included
-(`memory.oom.group` is 1), not just the run. The hub does not look at free memory. To take a box out, set
-`TETHER_TSF` to `"false"` in its own `satellite.yaml` and release; the entrypoint then drops
-`TETHER_TSF_FROM_HUB` too.
-
-### Updating and turning off
-
-**Hub first, then the boxes**, each time Tether changes: a run from a hub older than the box waits
-(`awaiting_hub`) and ends `needs_human` after 6 hours. A newer hub with an older box works.
-
-**To turn it off**, let the runs under way finish first, then follow tether `docs/tsf.md`, "Turning it off":
-the hub's side, then `TETHER_TSF` to `"false"` in `k8s/components/satellite/satellite.yaml` and a release.
+**To go back:** `git revert -m 1` the merge of the pull request "Tether's ticket factory off in every box", and
+release. That brings back the settings, the token, the bench, their tests and this section's instructions, the
+clone included. The Tether hub must hand out tickets again first (homelab-gitops).
 
 ## Merging its own pull requests
 

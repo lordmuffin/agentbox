@@ -7,13 +7,11 @@ kind: Kustomization
 #
 # The same machine as ../agentbox-hub: both are ../base with ../components/satellite and the
 # live channel's image. tests/deploy (PcInstance) fails on any difference but these:
-#   tsf-bench/      the factory's replay bench, in this box only
 #   values.yaml     node, size, home volume
 #   satellite.yaml  the name the hub knows it by, and the cache limit
 #   cache-pvc.yaml  15Gi for saved builds, not 20Gi
 #   the patches below and onepassworditem-tether-hub-secret.yaml: its OWN 1Password items,
-#                   prefixed agentbox-pc-. Only the factory's forge token is shared
-#                   (../components/satellite)
+#                   prefixed agentbox-pc-
 #   NONE of Andrew's personal LifeOS files. Everything about them is in ../agentbox-hub alone, so
 #                   there is nothing here to take out. LifeOS itself is installed on the first
 #                   start as on every agentbox (AGENTBOX_LIFEOS_INSTALL keeps its default), with
@@ -28,7 +26,6 @@ resources:
 components:
   - ../components/satellite
   - ../components/image-live
-  - tsf-bench
 patches:
   - path: satellite.yaml
     target:

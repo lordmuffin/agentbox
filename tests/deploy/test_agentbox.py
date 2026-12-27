@@ -1374,7 +1374,6 @@ HUB_ITEMS = {
     "agentbox-anthropic-api-key": ("agentbox-hub-anthropic-api-key", True),
     "agentbox-lifeos-user-readonly": ("lifeos-user-readonly-deploy-key", True),
     "agentbox-lifeos-user-push": ("agentbox-lifeos-user-push", True),
-    "agentbox-tsf-forge-token": ("agentbox-tsf-forge-token", True),
 }
 # The one item without the agentbox-hub- prefix: homelab-gitops docs/lifeos-user-backup.md
 # names it. Read-only, and the live render does not use it.
@@ -1382,9 +1381,6 @@ HUB_UNPREFIXED_ITEMS = {"lifeos-user-readonly-deploy-key"}
 # The one item shared with agentbox-0, on purpose: the hourly backup of Andrew's LifeOS files moves
 # here with its write key. agentbox-0 must have stopped pushing before the release that carries this.
 HUB_MOVED_ITEMS = {"agentbox-lifeos-user-push"}
-# The one item every box that runs tickets shares: the token a run's branch is pushed and its pull
-# request opened with. agentbox-0's own, so nobody makes a new one (components/satellite).
-FACTORY_ITEMS = {"agentbox-tsf-forge-token"}
 # Everything the live pod has and the hub instance does not, with the reason. An agent session
 # must find the same setup on both machines, so what is NOT here may not be missing or off
 # there: either give agentbox-hub the setting too, or add it here and to deploy/README.md
@@ -1398,9 +1394,8 @@ HUB_WITHOUT = {
         **dict.fromkeys(("TETHER_SUGGEST_URL", "TETHER_SUGGEST_MODEL", "TETHER_SUGGEST_KEY_FILE",
                          "TETHER_JEV_URL", "TETHER_JEV_KEY_FILE"), "features of the tetherd that serves the PWA"),
         **dict.fromkeys(("TETHER_INGRESS_SECRET_FILE", "TETHER_TSF_CLASSIFIER_KEY_FILE", "TETHER_TSF_CLASSIFIER_URL",
-                         "TETHER_TSF_CLASSIFIER_MODEL", "TETHER_TSF_CLASSIFIER_TIMEOUT"),
-                        "the Tether hub takes the tickets and classifies them (FactoryFromHub)"),
-        "TETHER_TSF_BENCH_REPO": "the replay bench is on agentbox-pc only (agentbox-pc/tsf-bench)",
+                         "TETHER_TSF_CLASSIFIER_MODEL", "TETHER_TSF_CLASSIFIER_TIMEOUT", "TETHER_TSF_REPOS",
+                         "TETHER_TSF_BUILD_CMD", "TETHER_TSF_BENCH_REPO"), "the factory is off in every box (FactoryOff)"),
         "TETHER_ARENA": "the arena",
         "KUBECONFIG": "read-only kubectl",
     },
@@ -1408,67 +1403,25 @@ HUB_WITHOUT = {
         "AGENTBOX_SSHD": "sshd",
         "AGENTBOX_NETBIRD": "NetBird",
         "AGENTBOX_LIFEOS": "LifeOS's background jobs stay off (Andrew, 2026-12-23); LifeOS itself is installed",
+        "TETHER_TSF": "the factory is off (Andrew, 2026-12-24); the base writes it 1",
     },
     # Set on both, to another value.
     "changed": {
         "TETHER_WEBPUSH_SUBJECT": "the hub's own address",
-        "TETHER_TSF": "on in both: the base writes it 1",
-        **dict.fromkeys(("TETHER_TSF_REPOS", "TETHER_TSF_BUILD_CMD"),
-                        "as agentbox-0 has them today; this repo's base is older"),
     },
     "mounts": {
         "/run/secrets/agentbox/tetherd-server": "no listener",
         **dict.fromkeys(("/run/secrets/agentbox/tether-vapid", "/run/secrets/agentbox/tether-app-session",
                          "/run/secrets/agentbox/tether-seal",
                          "/run/secrets/agentbox/tether-satellites/andrew-gamingpc"), "only a hub has these"),
-        "/run/secrets/agentbox/tether-ingress": "the Tether hub takes the webhook",
+        "/run/secrets/agentbox/tether-ingress": "the factory's webhook, off",
         "/run/secrets/agentbox/litellm-proxy-key": "suggestions, Jev and the classifier, see env",
         "/run/secrets/agentbox/netbird": "NetBird",
         "/etc/agentbox/ssh": "sshd",
         "/var/run/secrets/agentbox-reader": "read-only kubectl",
     },
-    "init": {"tsf-bench-init": "the replay bench is on agentbox-pc only"},
+    "init": {"tsf-bench-init": "the factory's replay bench, off"},
 }
-
-# The ticket-to-merge factory, on in every satellite with its runs from the Tether hub
-# (components/satellite): every TETHER_TSF* setting it has, and no other. The hub takes the webhook and
-# classifies, so there is no setting for either.
-FACTORY = {
-    "TETHER_TSF": "true",
-    "TETHER_TSF_FROM_HUB": "true",
-    "TETHER_TSF_REPOS": "lordmuffin/tether=/home/agent/git/tether",
-    "TETHER_TSF_ALLOW_PR": "1",
-    "TETHER_TSF_FORGE_URL": "https://git.apj.dev",
-    "TETHER_TSF_FORGE_TOKEN_FILE": "/run/secrets/agentbox/tsf-forge-token/token",
-    "TETHER_TSF_MAX_RUNS": "1",
-    "TETHER_TSF_BUILD_CMD": json.dumps(["sh", "-c", "exec claude -p --permission-mode acceptEdits --allowedTools "
-        + " ".join(f"'Bash({c})'" for c in ("git:*", "make:*", "go:*", "npm:*", "ls:*", "cat:*", "head:*", "tail:*",
-                                            "grep:*", "rg:*", "wc:*", "pwd", "diff:*", "tree:*"))
-        + ' < "$1"', "tsf-build", "{prompt_file}"], separators=(",", ":")),
-}
-# What a box needs only to take the webhook itself. No box may have any of it while its runs come from the
-# hub (factory_faults).
-WEBHOOK_ENV = {"POD_IP", "TETHER_PROXY_ADDR", "TETHER_PROXY_CERT", "TETHER_PROXY_KEY", "TETHER_PROXY_CLIENT_CA",
-               "TETHER_INGRESS_SECRET_FILE", "TETHER_TSF_CLASSIFIER_URL", "TETHER_TSF_CLASSIFIER_KEY_FILE"}
-WEBHOOK_SECRETS = {SERVER_SECRET, "agentbox-tether-ingress", "litellm-proxy-key"}
-WEBHOOK_OBJECTS = {("Service", "agentbox"), ("NetworkPolicy", "agentbox-ingress"),
-                   ("OnePasswordItem", "agentbox-tether-ingress"), ("OnePasswordItem", "litellm-proxy-key")}
-# The replay bench, on agentbox-pc only.
-BENCH_REPO = "/home/agent/git/tsf-bench"
-BENCH_SCRIPT = ("ConfigMap", "agentbox-tsf-bench-init")
-BENCH_VOLUME = "tsf-bench-init-script"
-
-
-def without_bench(objs):
-    """The render with exactly what agentbox-pc/tsf-bench adds taken out again."""
-    objs = [o for o in copy.deepcopy(objs) if (o["kind"], o["metadata"]["name"]) != BENCH_SCRIPT]
-    pod = statefulset(objs)["spec"]["template"]["spec"]
-    pod["initContainers"] = [c for c in pod.get("initContainers", []) if c["name"] != "tsf-bench-init"]
-    pod["volumes"] = [v for v in pod["volumes"] if v["name"] != BENCH_VOLUME]
-    (c,) = pod["containers"]
-    c["env"] = [e for e in c["env"] if e["name"] != "TETHER_TSF_BENCH_REPO"]
-    return objs
-
 
 def hub_differences(live, hub):
     """What the live pod spec has and the hub's lacks, turns off or changes, as HUB_WITHOUT's keys."""
@@ -1512,8 +1465,8 @@ PC_ITEMS = {name: (item.replace("agentbox-hub-", "agentbox-pc-"), optional)
             for name, (item, optional) in HUB_ITEMS.items() if item not in HUB_UNPREFIXED_ITEMS | HUB_MOVED_ITEMS}
 # What hub_differences may find between agentbox-hub's pod and agentbox-pc's: the name, and the init
 # containers with Andrew's personal LifeOS files. Everything else is the same machine; what agentbox-pc has on
-# top (the cache limit and the replay bench) is in PC_EXTRA_ENV and class PcBench.
-PC_EXTRA_ENV = {"AGENTBOX_CACHE_MAX_GB", "TETHER_TSF_BENCH_REPO"}
+# top (the cache limit) is in PC_EXTRA_ENV.
+PC_EXTRA_ENV = {"AGENTBOX_CACHE_MAX_GB"}
 PC_WITHOUT = {"env": set(), "off": set(), "changed": {"TETHER_SATELLITE_NAME"}, "mounts": set(),
               "init": {"lifeos-user-copy", "lifeos-user-push"}}
 PERSONAL_LIFEOS = ("LIFEOS_USER_COPY", "lifeos-user-copy", "lifeos-user-readonly")
@@ -1830,7 +1783,7 @@ class HubInstance(unittest.TestCase):
         self.assertEqual(len(HUB_MOVED_ITEMS), 1)
         self.assertEqual({p.removeprefix("vaults/HomeLab/items/") for p in live & set(items.values())}, HUB_MOVED_ITEMS)
         for path in items.values():
-            if path.removeprefix("vaults/HomeLab/items/") not in HUB_UNPREFIXED_ITEMS | HUB_MOVED_ITEMS | FACTORY_ITEMS:
+            if path.removeprefix("vaults/HomeLab/items/") not in HUB_UNPREFIXED_ITEMS | HUB_MOVED_ITEMS:
                 self.assertTrue(path.startswith("vaults/HomeLab/items/agentbox-hub-"), path)
 
     def test_every_mounted_secret_has_its_item_and_optionality_as_documented(self):
@@ -1926,8 +1879,7 @@ class PcInstance(unittest.TestCase):
                          PC_EXTRA_ENV)
 
     def test_nothing_else_differs_from_the_hub(self):
-        # agentbox-hub's render with the listed differences made by hand is this one, less the replay bench
-        # (agentbox-pc/tsf-bench, class PcBench).
+        # agentbox-hub's render with the listed differences made by hand is this one.
         want = keyed(copy.deepcopy(self.hub))
         for key in (("ConfigMap", "agentbox-lifeos-user-copy"), ("OnePasswordItem", "agentbox-lifeos-user-readonly"),
                     ("ConfigMap", "agentbox-lifeos-user-push"), ("OnePasswordItem", "agentbox-lifeos-user-push")):
@@ -1942,21 +1894,21 @@ class PcInstance(unittest.TestCase):
         pod = spec["template"]["spec"]
         pod["nodeSelector"] = {"kubernetes.io/hostname": "andrew-gamingpc"}
         del pod["affinity"]
-        pod["initContainers"] = []
+        pod["initContainers"] = self.pod.get("initContainers")  # none; kustomize writes that as null or leaves it out
+        self.assertFalse(pod["initContainers"])
         pod["volumes"] = [v for v in pod["volumes"] if not v["name"].startswith("lifeos-user-")]
         (c,) = pod["containers"]
         c["resources"] = {"requests": {"cpu": "2", "memory": "3Gi"}, "limits": {"cpu": "8", "memory": "12Gi"}}
         c["env"] = [e for e in c["env"] if e["name"] != "TETHER_SATELLITE_NAME"] + [
             {"name": "TETHER_SATELLITE_NAME", "value": "agentbox-pc"}, {"name": "AGENTBOX_CACHE_MAX_GB", "value": "15"}]
-        self.assertIn(BENCH_SCRIPT, keyed(self.objs))
-        got = keyed(without_bench(self.objs))
+        got = keyed(self.objs)
         self.assertEqual(set(got), set(want))
         for key in want:
             self.assertEqual(by_name(got[key]), by_name(want[key]), key)
 
     def test_takes_the_live_channel_image(self):
         comps = yaml.safe_load((PC / "kustomization.yaml").read_text())["components"]
-        self.assertEqual(comps, ["../components/satellite", "../components/image-live", "tsf-bench"])
+        self.assertEqual(comps, ["../components/satellite", "../components/image-live"])
 
     def test_satellite_settings(self):
         self.assertEqual(self.env["TETHER_HUB_URL"], "https://tetherd-hub.apj.dev")
@@ -1978,7 +1930,7 @@ class PcInstance(unittest.TestCase):
         text = yaml.safe_dump(self.objs)
         for word in (*PERSONAL_LIFEOS, "lifeos-user-push"):
             self.assertNotIn(word, text)
-        self.assertEqual([c["name"] for c in self.pod["initContainers"]], ["tsf-bench-init"])  # the replay bench's
+        self.assertFalse(self.pod.get("initContainers"))
         # Nor in what the two satellites share: only agentbox-hub adds them, none is taken out.
         for f in SATELLITE.glob("*.yaml"):
             for word in PERSONAL_LIFEOS:
@@ -2001,12 +1953,10 @@ class PcInstance(unittest.TestCase):
 
     # -- secrets and containment ----------------------------------------------------------------------
     def test_every_item_is_its_own_agentbox_pc_item(self):
-        # One written exception, and no more: FACTORY_ITEMS, the forge token both boxes share.
         items = {o["metadata"]["name"]: o["spec"]["itemPath"].removeprefix("vaults/HomeLab/items/")
                  for o in by_kind(self.objs, "OnePasswordItem")}
-        self.assertEqual(len(FACTORY_ITEMS), 1)
         self.assertEqual(items, {n: item for n, (item, _) in PC_ITEMS.items()})
-        for item in set(items.values()) - FACTORY_ITEMS:
+        for item in items.values():
             self.assertTrue(item.startswith("agentbox-pc-"), item)
         for v in self.pod["volumes"]:
             if "secret" in v:
@@ -2041,169 +1991,151 @@ class PcInstance(unittest.TestCase):
             self.assertIn(line, section)
 
 
-@needs_kustomize
-class PcBench(unittest.TestCase):
-    """deploy/k8s/agentbox-pc/tsf-bench: the replay bench, where it was on before the hub took the tickets.
-    A copy of ../../base's objects, held to the originals."""
-
-    def test_the_copies_are_the_bases_and_the_paths_agree(self):
-        objs, live = build(PC), build(LIVE)
-        got, want = keyed(objs)[BENCH_SCRIPT], keyed(live)[BENCH_SCRIPT]
-        for o in (got, want):
-            o["metadata"].pop("namespace")
-        self.assertEqual(got, want)
-        pod, live_pod = (statefulset(o)["spec"]["template"]["spec"] for o in (objs, live))
-        init, live_init = (next(c for c in p["initContainers"] if c["name"] == "tsf-bench-init") for p in (pod, live_pod))
-        self.assertEqual(by_name(init), by_name(live_init))
-        vol, live_vol = (next(v for v in p["volumes"] if v["name"] == BENCH_VOLUME) for p in (pod, live_pod))
-        self.assertEqual(vol, live_vol)
-        env = {e["name"]: e.get("value") for e in pod["containers"][0]["env"]}
-        self.assertEqual(env["TETHER_TSF_BENCH_REPO"], BENCH_REPO)
-        self.assertEqual({e["name"]: e["value"] for e in init["env"]}["BENCH_DIR"], BENCH_REPO)
-        # tetherd refuses to start when the bench is one of the repositories.
-        self.assertNotIn(BENCH_REPO, [r.split("=", 1)[1] for r in env["TETHER_TSF_REPOS"].split(",")])
-
-
-# entrypoint.sh tsf_secrets and tetherd read these as "on".
-ON = re.compile(r"^(1|t|T|true|TRUE|True)$")
 # agentbox-0's overlays from before its move here. They have the factory on from this repo's old base and
 # must render as they always did; no Flux tenant applies them (agentbox-0 runs homelab-gitops' own manifests,
-# and is being retired).
+# where its factory is off too, and is being retired).
 NOT_APPLIED = {"agentbox", "agentbox-lab", "agentbox-prod"}
+# What the factory brings besides TETHER_TSF_*: the webhook's secret, its item and the runs' forge token.
+FACTORY_WORDS = ("tsf", "tether-ingress", "TETHER_INGRESS_")
 
 
-def factory_boxes(k8s):
-    """Every box under k8s/ with the factory on: its name -> its render."""
-    found = {}
-    for kus in sorted(Path(k8s).glob("*/kustomization.yaml")):
-        box = kus.parent
-        if box.name in {"base", "components"} | NOT_APPLIED:
-            continue
-        objs = build(box)
-        if ON.match(env_values(objs).get("TETHER_TSF") or ""):
-            found[box.name] = objs
+def boxes(deploy):
+    """Every box: its path under k8s/ -> its render. Each overlay there, and whatever a Flux entry applies,
+    however deep it is and whatever its file is called. A new one is in here at once."""
+    k8s = (Path(deploy) / "k8s").resolve()
+    dirs = {f.parent for f in k8s.glob("*/kustomization.yaml")}
+    for f in (Path(deploy) / "flux").rglob("*.yaml"):
+        dirs |= {(Path(deploy).parent / d["spec"]["path"]).resolve() for d in docs(f)
+                 if d["kind"] == "Kustomization" and "path" in d.get("spec", {})}
+    names = {str(d.relative_to(k8s)): d for d in dirs}
+    return {n: build(d) for n, d in sorted(names.items()) if n not in {"base", "components"} | NOT_APPLIED}
+
+
+def factory_left(objs):
+    """Everything of the ticket factory in a render, one line each: none when it is off. Only the word "false"
+    is off: without TETHER_TSF nothing says so, and the base's 1 is one deleted line away."""
+    pod = statefulset(objs)["spec"]["template"]["spec"]
+    found = []
+    for c in pod["containers"]:
+        switch = [e.get("value") for e in c.get("env", []) if e["name"] == "TETHER_TSF"]
+        if switch != ["false"]:
+            found.append(f"TETHER_TSF is {switch}")
+    for c in pod["containers"] + (pod.get("initContainers") or []):
+        if c.get("envFrom"):
+            found.append(f"envFrom of {c['name']}: it can carry any setting")
+        if "tsf" in str([c.get("command"), c.get("args")]).lower():
+            found.append(f"command of {c['name']}")
+    named = {"init container": pod.get("initContainers") or [], "volume": pod["volumes"]}
+    for c in pod["containers"] + (pod.get("initContainers") or []):
+        named[f"env of {c['name']}"] = [e for e in c.get("env", [])
+                                       if c not in pod["containers"] or e["name"] != "TETHER_TSF"]
+        named[f"mount of {c['name']}"] = c.get("volumeMounts", [])
+    named["object"] = [o["metadata"] for o in objs]
+    for what, things in named.items():
+        found += [f"{what}: {x['name']}" for x in things
+                  if any(w.lower() in x["name"].lower() for w in FACTORY_WORDS)]
+    if not found and "tsf-" in yaml.safe_dump(objs):
+        found.append("a value names tsf-")
     return found
 
 
-def env_values(objs):
-    (c,) = statefulset(objs)["spec"]["template"]["spec"]["containers"]
-    return {e["name"]: str(e.get("value", "")) for e in c["env"]}
-
-
-def factory_faults(boxes):
-    """What is wrong with the factory over these boxes, one line each. A box whose runs come from the hub has
-    nothing of the webhook; a box without that setting takes the webhook itself, and there may be one."""
-    faults, webhook = [], []
-    for box, objs in boxes.items():
-        env = env_values(objs)
-        if not ON.match(env.get("TETHER_TSF_FROM_HUB", "")):
-            webhook.append(box)
-            continue
-        # tetherd refuses to start on --tsf-from-hub without these two.
-        if not (env.get("TETHER_HUB_URL") and ON.match(env.get("TETHER_HUB_SESSIONS", ""))):
-            faults.append(f"{box}: runs from the hub need TETHER_HUB_URL and TETHER_HUB_SESSIONS")
-        pod = statefulset(objs)["spec"]["template"]["spec"]
-        secrets = {v["secret"]["secretName"] for v in pod["volumes"] if "secret" in v}
-        for what, have in (("setting", WEBHOOK_ENV & set(env)), ("object", WEBHOOK_OBJECTS & set(keyed(objs))),
-                           ("secret", WEBHOOK_SECRETS & secrets)):
-            faults += [f"{box}: {what} {x} is only for a box that takes the webhook itself" for x in sorted(have)]
-        if any(c.get("ports") for c in pod["containers"]):
-            faults.append(f"{box}: a port, but nothing listens")
-    if len(webhook) > 1:
-        faults.append(f"{webhook} take tickets themselves: each tetherd keeps its own list of the tickets it has seen, so "
-                      "two of them can start the same run twice. Set TETHER_TSF_FROM_HUB (deploy/README.md, The factory)")
-    return faults
-
-
 @needs_kustomize
-class FactoryFromHub(unittest.TestCase):
-    """The ticket-to-merge factory is on in every box, and every box takes its runs from the Tether hub."""
+class FactoryOff(unittest.TestCase):
+    """The ticket-to-merge factory is off in every box (Andrew, 2026-12-24; deploy/README.md §The factory).
+    The base still has it on, for agentbox-0's old overlays, so what is not said here comes back from there."""
 
-    def edited(self, box, *edits):
-        """The factory's boxes, with one box's satellite.yaml changed."""
+    def edited(self, rel, old, new, more=None):
+        """The boxes with one file under k8s/ changed, and more files (path under deploy/ -> text) added."""
         with tempfile.TemporaryDirectory() as tmp:
-            k8s = Path(tmp) / "k8s"
-            shutil.copytree(DEPLOY / "k8s", k8s)
-            f = k8s / box / "satellite.yaml"
+            deploy = Path(tmp) / "deploy"
+            for d in ("k8s", "flux"):
+                shutil.copytree(DEPLOY / d, deploy / d)
+            f = deploy / "k8s" / rel
             text = f.read_text()
-            marker = "            - name: TETHER_SATELLITE_NAME\n"
-            self.assertEqual(text.count(marker), 1)
-            new = "".join(f'            - name: {n}\n              value: "{v}"\n' for n, v in edits)
-            f.write_text(text.replace(marker, new + marker))
-            return factory_boxes(k8s)
+            self.assertEqual(text.count(old), 1, old)
+            f.write_text(text.replace(old, new))
+            for path, body in (more or {}).items():
+                (deploy / path).parent.mkdir(parents=True, exist_ok=True)
+                (deploy / path).write_text(body)
+            return boxes(deploy)
 
-    def test_every_box_has_it_on_with_its_runs_from_the_hub(self):
-        boxes = factory_boxes(DEPLOY / "k8s")
-        self.assertEqual(set(boxes), {"agentbox-hub", "agentbox-pc"})
-        for box, objs in boxes.items():
+    def test_no_box_has_anything_of_it(self):
+        found = boxes(DEPLOY)
+        self.assertEqual(set(found), {"agentbox-hub", "agentbox-pc"})
+        for box, objs in found.items():
             with self.subTest(box):
-                env = env_values(objs)
-                want = dict(FACTORY, **({"TETHER_TSF_BENCH_REPO": BENCH_REPO} if box == "agentbox-pc" else {}))
-                self.assertEqual({k: v for k, v in env.items() if k.startswith("TETHER_TSF")}, want)
-                self.assertEqual(env["TETHER_HUB_SESSIONS"], "true")
-                # Never a merge without a person, no deploy hook, no arena.
-                for name in ("TETHER_TSF_ALLOW_MERGE", "TETHER_TSF_DEPLOY_CMD", "TETHER_ARENA"):
-                    self.assertNotIn(name, env)
-        argv = json.loads(FACTORY["TETHER_TSF_BUILD_CMD"])
-        self.assertEqual((argv[:2], argv[-1]), (["sh", "-c"], "{prompt_file}"))
-        self.assertNotIn("{prompt_file}", argv[2])  # the file reaches sh as $1, never in its script
-        self.assertNotIn("dangerously", argv[2])
+                self.assertEqual(factory_left(objs), [])
+                (c,) = statefulset(objs)["spec"]["template"]["spec"]["containers"]
+                self.assertEqual([e for e in c["env"] if "TSF" in e["name"]], [{"name": "TETHER_TSF", "value": "false"}])
 
-    def test_no_box_takes_a_webhook(self):
-        boxes = factory_boxes(DEPLOY / "k8s")
-        self.assertEqual(factory_faults(boxes), [])
-        for box, objs in boxes.items():
-            text = yaml.safe_dump(objs)
-            for word in ("tether-ingress", "litellm-proxy-key", "LiteLLM Proxy Key", SERVER_SECRET, "7443"):
-                self.assertNotIn(word, text, box)
-        self.assertFalse((DEPLOY / "k8s/components/factory-on").exists())
+    def test_every_box_a_flux_entry_applies_is_looked_at(self):
+        self.assertEqual(NOT_APPLIED, {p.name for p in (LIVE, LAB, PROD)})
+        # Also one deeper than the others, from an entry file with another name, that sets the variable twice.
+        entry = (FLUX / PC_ENTRY / "agentbox.yaml").read_text()
+        path = "./deploy/k8s/agentbox-pc"
+        self.assertEqual(entry.count(path), 1)
+        found = self.edited("agentbox-pc/satellite.yaml", "value: agentbox-pc", "value: agentbox-pc", {
+            "k8s/x/z/kustomization.yaml": "resources: [../../agentbox-pc]\npatches:\n  - target: {kind: StatefulSet}\n"
+                "    patch: |-\n      - {op: add, path: /spec/template/spec/containers/0/env/0, "
+                "value: {name: TETHER_TSF, value: '1'}}\n",
+            "flux/k3s2/pc/other.yaml": entry.replace(path, "./deploy/k8s/x/z")})
+        self.assertEqual(set(found), {"agentbox-hub", "agentbox-pc", "x/z"})
+        self.assertEqual(factory_left(found["x/z"]), ["TETHER_TSF is ['1', 'false']"])
 
-    def test_the_forge_token_is_an_optional_0400_file_only_the_agent_container_has(self):
-        for box, objs in factory_boxes(DEPLOY / "k8s").items():
-            with self.subTest(box):
-                pod = statefulset(objs)["spec"]["template"]["spec"]
-                (vol,) = [v["secret"] for v in pod["volumes"] if v["name"] == "tsf-forge-token"]
-                self.assertEqual(vol, {"secretName": "agentbox-tsf-forge-token", "defaultMode": 0o400, "optional": True,
-                                       "items": [{"key": "token", "path": "token"}]})
-                mount = {"name": "tsf-forge-token", "mountPath": "/run/secrets/agentbox/tsf-forge-token", "readOnly": True}
-                self.assertIn(mount, pod["containers"][0]["volumeMounts"])
-                self.assertIn("agentbox-tsf-forge-token", {o["metadata"]["name"] for o in by_kind(objs, "OnePasswordItem")})
-                for c in pod["initContainers"]:
-                    self.assertNotIn("tsf-forge-token", {m["name"] for m in c["volumeMounts"]})
-
-    def test_the_guard_sees_a_second_box_that_takes_tickets_itself(self):
-        off = ("TETHER_TSF_FROM_HUB", "false")
-        one = self.edited("agentbox-hub", off)
-        self.assertEqual(factory_faults(one), [])  # one is allowed, as before the hub took the tickets
-        two = {**one, "agentbox-pc": self.edited("agentbox-pc", off)["agentbox-pc"]}
-        (fault,) = factory_faults(two)
-        self.assertIn("agentbox-hub", fault)
-        self.assertIn("agentbox-pc", fault)
-
-    def test_the_guard_sees_what_is_left_of_a_webhook(self):
-        for name, value in (("TETHER_INGRESS_SECRET_FILE", "/x"), ("TETHER_TSF_CLASSIFIER_KEY_FILE", "/x"),
-                            ("TETHER_HUB_SESSIONS", "false")):
+    def test_the_guard_sees_it_come_in_another_way(self):
+        def container(pod):
+            return pod["containers"][0]
+        for name, change in (("envFrom", lambda pod: container(pod).update(envFrom=[{"configMapRef": {"name": "x"}}])),
+                             ("command", lambda pod: container(pod).update(args=["--tsf"])),
+                             ("env of x", lambda pod: pod.update(initContainers=[
+                                 {"name": "x", "env": [{"name": "TETHER_TSF", "value": "1"}]}]))):
             with self.subTest(name):
-                (fault,) = factory_faults(self.edited("agentbox-hub", (name, value)))
+                objs = build(PC)
+                change(statefulset(objs)["spec"]["template"]["spec"])
+                (fault,) = factory_left(objs)
                 self.assertIn(name, fault)
 
-    def test_a_box_can_be_taken_out(self):
-        self.assertEqual(set(self.edited("agentbox-hub", ("TETHER_TSF", "false"))), {"agentbox-pc"})
+    def test_the_guard_sees_the_bases_setting_come_back(self):
+        # The trap: without these lines the base's TETHER_TSF=1 comes through, and with it a tetherd that wants
+        # a webhook secret no box has.
+        line = '            - name: TETHER_TSF\n              value: "false"\n'
+        for new, value in (("", "1"), (line.replace("false", "true"), "true"), (line.replace("              value: \"false\"", "              $patch: delete"), None)):
+            with self.subTest(value):
+                for box, objs in self.edited("components/satellite/satellite.yaml", line, new).items():
+                    self.assertEqual(factory_left(objs), [f"TETHER_TSF is {[value] if value else []}"], box)
 
-    def test_the_overlays_it_does_not_look_at_are_agentbox_0s(self):
-        # A new box is looked at from its first day: only these three names are left out.
-        self.assertEqual(NOT_APPLIED, {p.name for p in (LIVE, LAB, PROD)})
+    def test_the_guard_sees_one_box_switch_it_on(self):
+        name = "            - name: TETHER_SATELLITE_NAME\n"
+        for var, value in (("TETHER_TSF", "true"), ("TETHER_TSF_BENCH_REPO", "/x"), ("TETHER_TSF_FROM_HUB", "true")):
+            with self.subTest(var):
+                found = self.edited("agentbox-pc/satellite.yaml", name,
+                                    f'            - name: {var}\n              value: "{value}"\n{name}')
+                self.assertEqual(factory_left(found["agentbox-hub"]), [])
+                (fault,) = factory_left(found["agentbox-pc"])
+                self.assertIn(var, fault)
+
+    def test_the_guard_sees_a_leftover_of_the_base(self):
+        for old, word in (("            - name: TETHER_TSF_BENCH_REPO\n              $patch: delete\n", "TETHER_TSF_BENCH_REPO"),
+                          ("        - name: tsf-bench-init-script\n          $patch: delete", "tsf-bench-init-script")):
+            with self.subTest(word):
+                for box, objs in self.edited("components/satellite/satellite.yaml", old, "").items():
+                    self.assertTrue([f for f in factory_left(objs) if word in f], box)
+
+    def test_merging_keeps_its_own_token(self):
+        # TETHER_AUTO_MERGE_* is not the factory's: it reads the token fj uses.
+        for box, objs in boxes(DEPLOY).items():
+            pod = statefulset(objs)["spec"]["template"]["spec"]
+            env = {e["name"]: e.get("value") for e in pod["containers"][0]["env"]}
+            self.assertEqual(env["TETHER_AUTO_MERGE_FORGE_TOKEN_FILE"], "/run/secrets/agentbox/forgejo-token/token", box)
+            (vol,) = [v["secret"]["secretName"] for v in pod["volumes"] if v["name"] == "forgejo-token"]
+            self.assertEqual(vol, "agentbox-forgejo-token", box)
 
     def test_the_docs(self):
         text = (DEPLOY / "README.md").read_text()
-        section = text.split("\n## The factory: tickets to pull requests\n", 1)[1].split("\n## ", 1)[0]
-        for word in ("agentbox-hub", "agentbox-pc", "TETHER_TSF_FROM_HUB", "`agentbox-tsf-forge-token`", "awaiting_hub",
-                     "git/tether", "remote.origin.url", "git-ssh.apj.dev", "Hub first", "runs from the hub"):
+        section = text.split("\n## The factory: off\n", 1)[1].split("\n## ", 1)[0]
+        for word in ("2026-12-24", "agentbox-hub", "agentbox-pc", "`TETHER_TSF`", '`"false"`', "TETHER_TSF_BENCH_REPO",
+                     "To go back", "git revert", "~/git/tsf-bench", "insteadOf", "agentbox-tsf-forge-token"):
             self.assertIn(word, section)
-        for path in (DEPLOY / "README.md", HANDOFF, *(DEPLOY / "k8s").rglob("*.yaml")):
-            for word in ("factory-on", "FactoryInOneBox", "is running is lost", "not running is lost"):
-                self.assertNotIn(word, path.read_text(), path)
-        self.assertIn("feat/hub-takes-tickets", HANDOFF.read_text())
 
 
 class ImagePins(unittest.TestCase):
