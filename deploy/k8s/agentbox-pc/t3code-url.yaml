@@ -1,0 +1,13 @@
+# The address agentbox-t3-pair puts in a pairing link (strategic merge patch; see t3code-host.yaml).
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: agentbox
+spec:
+  template:
+    spec:
+      containers:
+        - name: agentbox
+          env:
+            - name: AGENTBOX_T3CODE_URL
+              value: https://t3-pc.lab.apj.dev

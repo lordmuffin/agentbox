@@ -340,6 +340,24 @@ RUN git init --quiet lifeos \
  && rm -rf /out/lifeos/.git \
  && chmod -R u=rwX,go=rX /out/lifeos
 
+# --- t3code: T3 Code's server, off unless a box turns it on (README §T3 Code). A stage of its own, so a
+# bump downloads nothing else again. The sha256 is the file's line in the release's SHA256SUMS. The Mac's
+# app updates itself and must speak the server's protocol, so this pin follows the app, not the two-week rule.
+FROM debian:trixie-20261104-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS t3code
+ARG T3CODE_VERSION=0.1.18
+ARG T3CODE_SHA256=f0e117ca1fd9319a6161db432f99db7f51ef26d59e1efdb5dd3001eab97f75b2
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/*
+COPY curlrc /root/.curlrc
+WORKDIR /dl
+RUN curl -fsSLo t3.tgz "https://github.com/pingdotgg/t3code/releases/download/v${T3CODE_VERSION}/t3-${T3CODE_VERSION}-linux-x64.tar.gz" \
+ && echo "${T3CODE_SHA256}  t3.tgz" | sha256sum -c - \
+ && mkdir -p /out/t3code \
+ && tar -xzf t3.tgz -C /out/t3code --strip-components=1 --no-same-owner \
+ && chmod -R u=rwX,go=rX /out/t3code \
+ && rm -rf /dl/*
+
 # --- pgdg: the PostgreSQL Global Development Group's apt repo, for postgresql-16 (Debian trixie
 # ships 17 only; jarvis-voice's tests want 16's pg_dump and server). The key is fetched here and
 # accepted only if it is the one key with PGDG's published fingerprint; the final stage gets
@@ -474,6 +492,8 @@ COPY --from=jarvis-testenv --chown=1000:1000 /opt/uv/cache /opt/uv/cache
 COPY --from=gomod /out/go-mod-seed /opt/go-mod-seed
 # LifeOS's release, for the entrypoint's install_lifeos (README §LifeOS). Root-owned.
 COPY --from=lifeos /out/lifeos /opt/lifeos
+# T3 Code (README §T3 Code). Root-owned, and not on PATH: entrypoint.sh and agentbox-t3-pair name it.
+COPY --from=t3code /out/t3code /opt/t3code
 # Often changing copies, last.
 COPY --from=herd /out/usr/local/ /usr/local/
 COPY --from=tetherd /out/bin/tetherd /usr/local/bin/tetherd
@@ -497,6 +517,7 @@ RUN chromium --version \
  && pg_dump --version | grep -q '(PostgreSQL) 16\.' && pg_restore --version | grep -q '(PostgreSQL) 16\.' \
  && psql --version && /usr/lib/postgresql/16/bin/postgres --version \
  && python3 -m pytest --version \
+ && /opt/t3code/t3 --version \
  && go version
 
 # `require('agentbox-browser')` and the `agentbox-browser` command; see README §Browser testing.
@@ -511,6 +532,8 @@ COPY --chmod=0755 lifeos-services.sh lifeos /opt/agentbox/
 COPY --chmod=0755 agentbox-pg.sh /opt/agentbox/
 # `forgejo-mcp-agentbox`, the command Claude Code runs as the forgejo MCP server (README §Forgejo MCP).
 COPY --chmod=0755 forgejo-mcp-agentbox.sh /opt/agentbox/
+# `agentbox-t3-pair`, which prints a pairing link for this box's T3 Code (README §T3 Code).
+COPY --chmod=0755 agentbox-t3-pair.sh /opt/agentbox/
 # The read tools the entrypoint allows in Claude's settings; generated from the tools fixture.
 COPY --chmod=0644 forgejo-mcp-read-tools.txt /opt/agentbox/
 # tetherd's Claude Code hooks, merged into ~/.claude/settings.json on every start (README §Claude hooks).
@@ -524,6 +547,7 @@ RUN chmod 0755 /etc/agentbox \
  && ln -s /opt/agentbox/fj-reauth.sh /usr/local/bin/fj-reauth \
  && ln -s /opt/agentbox/lifeos /usr/local/bin/lifeos \
  && ln -s /opt/agentbox/agentbox-pg.sh /usr/local/bin/agentbox-pg \
+ && ln -s /opt/agentbox/agentbox-t3-pair.sh /usr/local/bin/agentbox-t3-pair \
  && ln -s /opt/agentbox/forgejo-mcp-agentbox.sh /usr/local/bin/forgejo-mcp-agentbox \
  && ln -s /opt/agentbox/browser /usr/local/lib/node_modules/agentbox-browser \
  && ln -s /opt/agentbox/browser/cli.cjs /usr/local/bin/agentbox-browser \

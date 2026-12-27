@@ -12,6 +12,7 @@ kind: Kustomization
 #   cache-pvc.yaml  15Gi for saved builds, not 20Gi
 #   the patches below and onepassworditem-tether-hub-secret.yaml: its OWN 1Password items,
 #                   prefixed agentbox-pc-
+#   ../components/t3code and t3code-*.yaml: T3 Code, on in this box only, at t3-pc.lab.apj.dev
 #   NONE of Andrew's personal LifeOS files. Everything about them is in ../agentbox-hub alone, so
 #                   there is nothing here to take out. LifeOS itself is installed on the first
 #                   start as on every agentbox (AGENTBOX_LIFEOS_INSTALL keeps its default), with
@@ -25,8 +26,21 @@ resources:
   - cache-pvc.yaml
 components:
   - ../components/satellite
+  - ../components/t3code
   - ../components/image-live
 patches:
+  - path: t3code-host.yaml
+    target:
+      group: traefik.io
+      version: v1alpha1
+      kind: IngressRoute
+      name: t3code
+  - path: t3code-url.yaml
+    target:
+      group: apps
+      version: v1
+      kind: StatefulSet
+      name: agentbox
   - path: satellite.yaml
     target:
       group: apps

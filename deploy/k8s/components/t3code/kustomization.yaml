@@ -1,0 +1,27 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+# T3 Code in an agentbox, on, with fixed limits and a private https address (README §T3 Code).
+# For an overlay on ../satellite, listed AFTER it: satellite takes the ports away, this adds one.
+#   policy.json           T3 Code's machine-wide policy: what nobody in the box can turn on again
+#   claude-settings.json  what every Claude thread of T3 Code starts with; the policy names it
+#   statefulset.yaml      the switch, the port and the two files, read-only
+#   network.yaml          Service, the one way in (Traefik's pods, port 3773), and the route
+# The overlay brings its host name, in three places (../../agentbox-pc/t3code-host.yaml and
+# t3code-url.yaml); until it does, the host is t3code.invalid, which nothing resolves.
+#
+# The generated name ends in a hash of the two files, so a changed limit restarts the pod. T3 Code
+# reads its policy only when it starts.
+resources:
+  - network.yaml
+configMapGenerator:
+  - name: t3code-policy
+    files:
+      - policy.json
+      - claude-settings.json
+patches:
+  - path: statefulset.yaml
+    target:
+      group: apps
+      version: v1
+      kind: StatefulSet
+      name: agentbox

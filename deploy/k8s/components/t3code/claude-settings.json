@@ -1,0 +1,28 @@
+{
+  "permissions": {
+    "disableBypassPermissionsMode": "disable",
+    "deny": [
+      "Bash(t3)",
+      "Bash(t3 *)",
+      "Bash(*/opt/t3code/*)",
+      "Bash(*agentbox-t3-pair*)",
+      "Bash(*T3CODE_HOME*)",
+      "Bash(*.t3code-server/server.log*)",
+      "Bash(*.t3code-server/userdata/secrets*)",
+      "Bash(*.t3code-server/userdata/state*)",
+      "Bash(*.t3code-server/userdata/server-*)",
+      "Bash(*.t3code-server/userdata/settings.json*)",
+      "Bash(*.t3code-server/userdata/logs*)",
+      "Read(~/.t3code-server/server.log*)",
+      "Read(~/.t3code-server/userdata/secrets/**)",
+      "Read(~/.t3code-server/userdata/state*)",
+      "Read(~/.t3code-server/userdata/server-*)",
+      "Read(~/.t3code-server/userdata/settings.json)",
+      "Read(~/.t3code-server/userdata/logs/**)",
+      "Edit(~/.t3code-server/server.log*)",
+      "Edit(~/.t3code-server/userdata/**)",
+      "mcp__t3-code__t3_environment_link",
+      "mcp__t3-code__t3_thread_handoff"
+    ]
+  }
+}

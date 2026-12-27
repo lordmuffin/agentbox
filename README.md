@@ -481,6 +481,95 @@ Still to do in homelab-gitops after this image is built and released (same order
 
 Until the mount exists the image runs as before: the step logs and skips.
 
+## T3 Code
+
+[T3 Code](https://t3.codes) 0.1.18, in `/opt/t3code` (root's, read-only for `agent`, not on `PATH`): a server
+that runs Claude threads in this box and shows them in Andrew's T3 Code app beside his other machines. It is
+in the image for every box and **on in agentbox-pc only**, at `https://t3-pc.lab.apj.dev`. Tether stays what
+answers approvals: a thread is an ordinary Claude session, so tetherd's hooks (§Claude hooks) are in it.
+
+**On or off.** `AGENTBOX_T3CODE=on`, set by `deploy/k8s/components/t3code`; anything else is off. To turn it
+off in agentbox-pc, take the component and the patches `t3code-host.yaml` and `t3code-url.yaml` out of
+`deploy/k8s/agentbox-pc/kustomization.yaml` and release. To turn it on in another box, add the component after
+`satellite`, with that box's own host in two such patches; its namespace also needs the certificate
+`lab-apj-dev-tls` (homelab-gitops, as in its #1258).
+
+**How it runs** (`entrypoint.sh` §2e). It listens on the pod's address, port 3773, and nowhere else. Its data is
+in `~/.t3code-server` (0700, on the home volume), so projects, threads and paired devices survive a restart of
+the pod. It is restarted 10 seconds after it exits, longer each time up to 5 minutes, and never stops the box.
+The pod's log says only that it started, stopped or exited, and the version. T3 Code's own output starts with a
+working pairing link, so it goes to `~/.t3code-server/server.log` (0600, at most two files of about 1 MB). It is
+not started, with a line that says why, when `/etc/t3code/policy.json` is missing or does not turn full access and
+T3 Connect off, when port 3773 is taken (Andrew's trial script may have it), or when `server.log` is a link or a
+pipe instead of a file. With no policy file T3 Code would run with no limits at all.
+
+**The limits** are two files in the component, mounted read-only and owned by root:
+
+- `policy.json`, T3 Code's [machine-wide policy](https://t3.codes/docs/managed-policy), which its server enforces
+  for every device. No full access (Auto is the highest mode), new threads start in Supervised, T3 Connect off,
+  usage reports off, no updates of itself or of Claude, other devices allowed, and Claude the only agent, because
+  Tether's hooks are Claude's. No webhooks, no cookies from other browsers, no tunnel to the box's local ports, and
+  no worktree commands out of a repository's `t3.json`. It also fixes which `claude` runs, with which arguments,
+  config folder and environment. T3 Code's own server settings could say that too, but an agent here can write that
+  file; it cannot write this one.
+- `claude-settings.json`, which the policy gives every Claude thread with `--settings`: no bypass mode, and rules
+  that keep agents from T3 Code's command, keys, database, settings and logs, and from linking this box to another
+  machine. It is not in `~/.claude/settings.json`, which LifeOS rebuilds here. Threads can still use their worktrees
+  and attachments, which are in the same folder. The rules for commands match the text of a command, so they stop
+  an accident, not an agent that words it differently; the policy is the limit that holds.
+
+A changed limit restarts the pod, since T3 Code reads its policy only when it starts. Check one with
+`/opt/t3code/t3 policy check policy.json`.
+
+**Pair a device.** On the home network, the tailnet or NetBird:
+
+    kubectl -n agentbox-pc exec agentbox-0 -c agentbox -- agentbox-t3-pair
+
+It prints one link, `https://t3-pc.lab.apj.dev/pair#token=...`, which works once, for 5 minutes, and gives that
+device full control of T3 Code here, terminals included. Open it on the device, or paste it in the app under
+Settings → Environments → Add environment. The box shows up as `agentbox-0`, the pod's name; rename it there.
+Do not put the link in a chat or a note. Settings → Sharing & access lists the paired devices and removes one.
+
+**Other machines.** T3 Code on another of Andrew's machines can link to this box, so that its agents can start and
+follow threads here, and an agent client can use `https://t3-pc.lab.apj.dev/mcp`. Both need a code from the command
+above (the part after `token=`) and end after 30 days. Either way a thread here gets Auto at most: one that asked
+for full access was given Auto. `linkedEnvironments` is left out of the policy because `false` refuses links in both
+directions. What holds back a link from this box to another machine is therefore: the other machine's pairing code,
+which only its owner can make; the rules above; and the box's egress, only in part. The egress has no way to the
+home network, but it does reach Traefik and Cloudflare, so a machine with an address there can be reached. Do not give
+this box a pairing code of another machine.
+
+The route passes every path of its one host. What each use was seen to need (0.1.18), for a route that passes less:
+
+| Use | Paths |
+|---|---|
+| Paired device | `/pair`, `/assets/*` and the page's other files, `/api/auth/browser-session`, `/api/auth/session`, `/api/auth/websocket-ticket`, `/ws` (web socket); more of `/api/*` as it is used |
+| MCP sign-in | `/.well-known/oauth-protected-resource` (also with `/mcp`), `/.well-known/oauth-authorization-server`, `/oauth/mcp/register`, `/oauth/mcp/authorize`, `/oauth/mcp/decision`, `/oauth/mcp/token`, `/oauth/mcp/revoke`; `authorize` leads to the page `/connect-agent`, which needs `/assets/*` and by the program's code `/oauth/mcp/approval` |
+| MCP | `/mcp` |
+| Link from another machine | `/.well-known/t3/environment`, `/oauth/mcp/register`, `/oauth/mcp/decision`, `/oauth/mcp/token`, `/oauth/mcp/revoke`, `/mcp`; by the program's code also `/api/links/thread` and what is under it, to follow a thread |
+
+A link insists on https, and the MCP sign-in answers with the address it was asked at, so the proxy has to pass on
+the host name and `X-Forwarded-Proto`, as Traefik does.
+
+**Raise the version.** The app on the Mac updates itself, and app and server must speak the same protocol, so
+this pin has to follow: when the app says the server is behind, set `T3CODE_VERSION` and `T3CODE_SHA256` (its line
+in the release's `SHA256SUMS`) in the `Dockerfile` and release. Read the release notes for the policy first: T3 Code
+refuses to start on a key it does not know. After a release, try one Allow, one Deny and one command a rule blocks.
+
+**Go back.** Turn it off as above, or go back to an older release. An older T3 Code may refuse a database that a
+newer one has written; then move `~/.t3code-server` aside, which loses the threads and the paired devices.
+
+**What it does not protect against.** T3 Code, its agents, tetherd and every other session here run as one user.
+An agent that ignores its rules can read T3 Code's keys and data in this box, make itself a pairing link, stop
+T3 Code or start another program. Only T3 Code's own threads have the rules, and a repository's or the home's Claude
+settings can still allow a command, so that Supervised does not ask for it; other Claude sessions here have no such
+rules. The policy holds against all of them, for the T3 Code that the entrypoint runs. Every pod in the cluster can
+reach the sign-in page through Traefik, because NetBird's traffic looks like a pod's; pairing is the lock there.
+Processes on the PC itself (the node) can reach the port directly. Between Traefik and the pod the traffic is
+plain http, inside the cluster.
+
+With nothing running it uses about 300 MB of memory. Unpacked it adds about 500 MB to the image.
+
 ## 1Password CLI
 
 `op` is in the image (`OP_VERSION`, sha256-checked, from `cache.agilebits.com`), so an agent can
@@ -536,7 +625,9 @@ and, where there is a `bun`, LifeOS's own settings merge on the result (see [Lif
 `tests/test_cache_trim.py` its build cache clean-up on a temporary folder (see
 [Build cache](#build-cache)),
 `tests/test_op_token.py` its 1Password token step against a fake tetherd (see
-[1Password CLI](#1password-cli)), and
+[1Password CLI](#1password-cli)),
+`tests/deploy/test_t3code.py` T3 Code's limits and route, and its entrypoint step against a stand-in
+program (see [T3 Code](#t3-code); needs `jq`),
 `tests/test_image.py` holds the Dockerfile, entrypoint and workflows to their rules, and
 `tests/deploy/` the Kubernetes manifests (with `HOMELAB_GITOPS=<checkout>` and `kustomize`
 for the checks that read platform files or render; see [deploy/README.md](deploy/README.md)).

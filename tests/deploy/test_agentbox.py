@@ -1467,9 +1467,31 @@ PC_ITEMS = {name: (item.replace("agentbox-hub-", "agentbox-pc-"), optional)
 # containers with Andrew's personal LifeOS files. Everything else is the same machine; what agentbox-pc has on
 # top (the cache limit) is in PC_EXTRA_ENV.
 PC_EXTRA_ENV = {"AGENTBOX_CACHE_MAX_GB"}
+# T3 Code, on in agentbox-pc only. These objects, settings, mounts, volume and port and no others;
+# test_t3code.py pins what is in them.
+PC_T3CODE = {("ConfigMap", "t3code-policy"), ("Service", "t3code"), ("NetworkPolicy", "t3code-ingress"),
+             ("IngressRoute", "t3code")}
+PC_T3CODE_ENV = {"AGENTBOX_T3CODE", "AGENTBOX_T3CODE_ADDR", "AGENTBOX_T3CODE_URL"}
 PC_WITHOUT = {"env": set(), "off": set(), "changed": {"TETHER_SATELLITE_NAME"}, "mounts": set(),
               "init": {"lifeos-user-copy", "lifeos-user-push"}}
 PERSONAL_LIFEOS = ("LIFEOS_USER_COPY", "lifeos-user-copy", "lifeos-user-readonly")
+
+
+def without_t3code(objs):
+    """agentbox-pc's render less exactly what PC_T3CODE lists: anything else of it stays and fails a test."""
+    objs = copy.deepcopy(objs)
+    for o in objs:  # the ConfigMap's name ends in a hash of its files
+        if o["kind"] == "ConfigMap":
+            o["metadata"]["name"] = re.sub(r"^t3code-policy-[a-z0-9]{10}$", "t3code-policy", o["metadata"]["name"])
+    objs = [o for o in objs if (o["kind"], o["metadata"]["name"]) not in PC_T3CODE]
+    pod = statefulset(objs)["spec"]["template"]["spec"]
+    pod["volumes"] = [v for v in pod["volumes"] if v["name"] != "t3code-policy"]
+    (c,) = pod["containers"]
+    c["env"] = [e for e in c["env"] if e["name"] not in PC_T3CODE_ENV]
+    c["volumeMounts"] = [m for m in c["volumeMounts"] if m["name"] != "t3code-policy"]
+    if c.get("ports") == [{"name": "t3code", "containerPort": 3773, "protocol": "TCP"}]:
+        del c["ports"]
+    return objs
 
 
 def by_name(obj):
@@ -1876,7 +1898,7 @@ class PcInstance(unittest.TestCase):
         hub = statefulset(self.hub)["spec"]["template"]["spec"]
         self.assertEqual(hub_differences(hub, self.pod), PC_WITHOUT)
         self.assertEqual(set(self.env) - {e["name"] for e in hub["containers"][0]["env"]},
-                         PC_EXTRA_ENV)
+                         PC_EXTRA_ENV | PC_T3CODE_ENV)
 
     def test_nothing_else_differs_from_the_hub(self):
         # agentbox-hub's render with the listed differences made by hand is this one.
@@ -1901,14 +1923,14 @@ class PcInstance(unittest.TestCase):
         c["resources"] = {"requests": {"cpu": "2", "memory": "3Gi"}, "limits": {"cpu": "8", "memory": "12Gi"}}
         c["env"] = [e for e in c["env"] if e["name"] != "TETHER_SATELLITE_NAME"] + [
             {"name": "TETHER_SATELLITE_NAME", "value": "agentbox-pc"}, {"name": "AGENTBOX_CACHE_MAX_GB", "value": "15"}]
-        got = keyed(self.objs)
+        got = keyed(without_t3code(self.objs))
         self.assertEqual(set(got), set(want))
         for key in want:
             self.assertEqual(by_name(got[key]), by_name(want[key]), key)
 
     def test_takes_the_live_channel_image(self):
         comps = yaml.safe_load((PC / "kustomization.yaml").read_text())["components"]
-        self.assertEqual(comps, ["../components/satellite", "../components/image-live"])
+        self.assertEqual(comps, ["../components/satellite", "../components/t3code", "../components/image-live"])
 
     def test_satellite_settings(self):
         self.assertEqual(self.env["TETHER_HUB_URL"], "https://tetherd-hub.apj.dev")
@@ -1963,15 +1985,16 @@ class PcInstance(unittest.TestCase):
                 name = v["secret"]["secretName"]
                 self.assertIs(v["secret"].get("optional", False), PC_ITEMS[name][1], name)
 
-    def test_egress_is_the_hubs_and_nothing_gets_in(self):
+    def test_egress_is_the_hubs_and_nothing_gets_in_but_t3code(self):
+        rest = without_t3code(self.objs)
         pc, hub = ({p["metadata"]["name"]: p["spec"] for p in by_kind(objs, "NetworkPolicy")}
-                   for objs in (self.objs, self.hub))
+                   for objs in (rest, self.hub))
         self.assertEqual(pc, hub)
         self.assertIn("104.16.0.0/13", yaml.safe_dump(pc["agentbox-egress"]))  # npm, for the LifeOS install
-        kinds = {o["kind"] for o in self.objs}
+        kinds = {o["kind"] for o in rest}
         self.assertFalse(kinds & {"Service", "Ingress", "IngressRoute", "PrometheusRule", "ServiceAccount", "Role",
                                   "RoleBinding"})
-        self.assertNotIn("ports", self.c)
+        self.assertNotIn("ports", statefulset(rest)["spec"]["template"]["spec"]["containers"][0])
 
     # -- the others and the docs ------------------------------------------------------------------------
     def test_no_other_overlay_knows_about_it(self):
