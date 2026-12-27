@@ -204,7 +204,9 @@
 #                             pipeline (tether docs/tsf.md; unset: off). Both files get 0600
 #                             copies. No webhook secret: TETHER_TSF and TETHER_TSF_BENCH_REPO are
 #                             unset (off, logged). No classifier key: TETHER_TSF_CLASSIFIER_URL is
-#                             unset too (logged), so tetherd acts on no event.
+#                             unset too (logged), so tetherd acts on no event. TETHER_TSF off:
+#                             TETHER_TSF_FROM_HUB and TETHER_TSF_BENCH_REPO (logged) are unset, as
+#                             tetherd starts with neither of them alone.
 #                             TETHER_TSF_FORGE_TOKEN_FILE (pull requests, --tsf-allow-pr) gets a
 #                             0600 copy too; a missing token unsets it and TETHER_TSF_ALLOW_PR
 #                             (logged). The other TETHER_TSF_* pass through.
@@ -895,12 +897,14 @@ multi_tenancy() {
 # With TETHER_TSF_FROM_HUB the hub takes the webhook and classifies: neither secret is needed, and
 # the settings for them go, so nothing is half configured. tetherd exits on it without --tsf,
 # --hub-url and --hub-sessions, so without a hub both go off together.
+# With TETHER_TSF off, the two settings tetherd does not start on without it go, and so does TETHER_TSF
+# itself: tetherd exits on a word that is no bool ("off").
 tsf_secrets() {
   local on='^(1|t|T|true|TRUE|True)$' from_hub="" copy classifier=off
   [[ ${TETHER_TSF_FROM_HUB:-} =~ $on ]] && from_hub=1
   if ! [[ ${TETHER_TSF:-} =~ $on ]]; then
-    [[ -z $from_hub ]] || unset TETHER_TSF_FROM_HUB
-    return 0
+    [[ -z ${TETHER_TSF_BENCH_REPO:-} ]] || log "tetherd tsf bench off: the factory is off (TETHER_TSF)"
+    unset TETHER_TSF TETHER_TSF_FROM_HUB TETHER_TSF_BENCH_REPO; return 0
   fi
   if [[ -n $from_hub ]]; then
     unset TETHER_INGRESS_SECRET_FILE TETHER_TSF_CLASSIFIER_KEY_FILE TETHER_TSF_CLASSIFIER_URL

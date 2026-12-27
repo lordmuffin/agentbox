@@ -503,6 +503,42 @@ class TsfShell(unittest.TestCase):
             self.assertNotIn("TETHER_TSF_FROM_HUB", out)
             self.assertEqual(logs, [])
 
+    def test_the_bench_goes_when_the_factory_is_off(self):
+        # tetherd exits on --tsf-bench-repo without --tsf ("needs --tsf"). Said, so nobody looks for the bench.
+        for v in (None, "false", "0", "", "off"):
+            for from_hub in ({}, {"TETHER_TSF_FROM_HUB": "true"}):
+                with self.subTest(v=v, from_hub=bool(from_hub)):
+                    env = {} if v is None else {"TETHER_TSF": v}
+                    logs, out = self.run_tsf(TETHER_TSF_BENCH_REPO="/r/bench", **self.HUB, **from_hub, **env)
+                    self.assertEqual(out, self.HUB)  # nor TETHER_TSF itself: tetherd exits on a word like "off"
+                    self.assertEqual(logs, ["agentbox: tetherd tsf bench off: the factory is off (TETHER_TSF)"])
+
+    def test_tetherd_starts_with_the_factory_off_and_a_bench_path(self):
+        # start_tetherd as a whole, against a tetherd with the real one's rules (tether internal/config/validate.go
+        # and handout.go): both settings need --tsf, and a switch must be a Go bool.
+        fake, started = self.tmp / "bin", self.tmp / "started"
+        fake.mkdir()
+        (fake / "tetherd").write_text("""#!/usr/bin/env bash
+[[ $1 == serve ]] || exit 0
+case ${TETHER_TSF:-false} in 1|true) on=1 ;; 0|false) on= ;; *) echo "bad bool" >&2; exit 2 ;; esac
+[[ -n $on || -z ${TETHER_TSF_BENCH_REPO:-} ]] || { echo "bench needs --tsf" >&2; exit 2; }
+[[ -n $on || ${TETHER_TSF_FROM_HUB:-false} != true ]] || { echo "from-hub needs --tsf" >&2; exit 2; }
+env | grep "^TETHER_TSF" >"$STARTED"; echo ok >>"$STARTED"
+""")
+        (fake / "tetherd").chmod(0o755)
+        script = 'source "$1" && start_tetherd && wait "$tetherd_pid"'
+        for v in ("false", "off", ""):
+            with self.subTest(v):
+                started.unlink(missing_ok=True)
+                p = subprocess.run(["bash", "-c", script, "bash", str(ENTRYPOINT)], capture_output=True, text=True, timeout=30,
+                                   env={"PATH": f"{fake}:/usr/bin:/bin", "HOME": str(self.tmp), "STARTED": str(started),
+                                        "AGENTBOX_RUNTIME_DIR": str(self.run_dir), "AGENTBOX_HMAC_KEY_FILE": str(self.key),
+                                        "AGENTBOX_VAPID_KEY_FILE": f"{self.tmp}/none", "TETHER_TSF": v,
+                                        "TETHER_TSF_BENCH_REPO": "/r/bench", "TETHER_TSF_FROM_HUB": "true"})
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(started.read_text(), "ok\n")
+                self.assertIn("tetherd tsf bench off: the factory is off", p.stdout)
+
     def test_from_hub_false_is_as_without_it(self):
         logs, out = self.from_hub(TETHER_TSF_FROM_HUB="false")
         self.assertIn("tetherd tsf off: no webhook secret", logs[0])
