@@ -17,7 +17,7 @@ deploy/
   flux/k3s2/pc/      entry: Kustomization agentbox-pc -> k8s/agentbox-pc    (the third, on the gaming PC)
   k8s/base/          every namespaced object, no namespace
   k8s/components/    kubectl-readonly, alerts (k3s2 only); image-live, image-lab (the channel pins);
-                     satellite (what agentbox-hub and agentbox-pc share)
+                     satellite (what agentbox-hub and agentbox-pc share); t3code (agentbox-pc only)
   k8s/agentbox/      k3s2, live channel
   k8s/agentbox-lab/  k3s2, lab channel: the same instance, the lab image
   k8s/agentbox-prod/ prod, live channel; values.yaml and egress.yaml hold every prod difference
@@ -199,6 +199,7 @@ and drops, its egress and its saved builds holds here, and a test fails on any d
 | Requests, limits | 250m/3Gi, 4 CPU/10Gi | 2 CPU/3Gi, 8 CPU/12Gi. The request keeps the sessions' share beside up to six Forgejo runners with 4 CPUs each; the limit was sized for a factory run beside two sessions, and stays (§The factory) |
 | Home, saved builds | 40Gi, 20Gi | 20Gi, 15Gi (`AGENTBOX_CACHE_MAX_GB=15`): the disk is shared with games |
 | Name at the hub | `agentbox-hub` | `agentbox-pc`, in the hub's own `TETHER_SATELLITES` |
+| T3 Code (README §T3 Code) | off; nothing listens | on, at `https://t3-pc.lab.apj.dev`: Traefik's pods reach port 3773, nothing else gets in |
 | LifeOS personal files | Andrew's, owned and backed up there | LifeOS's blank ones; nothing about Andrew's is in this overlay |
 
 **While Andrew plays.** The pod tolerates no `gaming` taint: a running pod is not evicted, but one

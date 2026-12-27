@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "organization": "agentbox",
+  "settings": {
+    "defaultRuntimeMode": { "value": "approval-required", "locked": true },
+    "autoUpdateProviders": { "value": false, "locked": true },
+    "enableProviderUpdateChecks": { "value": false, "locked": true }
+  },
+  "limits": {
+    "maxRuntimeMode": "auto",
+    "clients": ["remote"],
+    "connect": false,
+    "telemetry": false,
+    "webhookTasks": false,
+    "browserCookieImport": false,
+    "previewTunnel": false,
+    "worktreeLayoutCommands": false,
+    "updates": { "mode": "off" },
+    "providers": {
+      "allowedDrivers": ["claudeAgent"],
+      "instances": {
+        "claudeAgent": {
+          "locked": true,
+          "binaryPath": "/usr/local/bin/claude",
+          "launchArgs": "--settings /etc/t3code/claude-settings.json"
+        }
+      }
+    }
+  }
+}

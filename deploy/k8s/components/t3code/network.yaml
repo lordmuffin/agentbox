@@ -1,0 +1,69 @@
+# How a device reaches T3 Code: https at Traefik, then plain http to this pod's port 3773.
+apiVersion: v1
+kind: Service
+metadata:
+  name: t3code
+spec:
+  type: ClusterIP
+  selector:
+    app: agentbox
+  ports:
+    - name: http
+      port: 3773
+      targetPort: t3code
+      protocol: TCP
+---
+# The only way in; ../../base's default-deny closes everything else. Traefik's own pods, not its whole
+# namespace. kube-router matches after DNAT, so this names the pods and the target port.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: t3code-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app: agentbox
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - {protocol: TCP, port: 3773}
+---
+# external-dns makes the DNS record from the annotations: there is no wildcard for *.lab.apj.dev.
+# whitelist-auth is the platform's (homelab-gitops apps/networking/traefik-kustomize/auth); Traefik
+# allows a middleware of another namespace (allowCrossNamespace). It lets in the home network, the
+# tailnet and NetBird. NetBird's traffic arrives from the pod network, so that range cannot be
+# taken out, and with it every pod in the cluster passes. T3 Code's own pairing is the lock.
+# Traefik passes a web socket on by itself. One route, one host, every path; README §T3 Code lists the
+# paths each use needs. Another address is another entry in `routes`, with middlewares of its own.
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: t3code
+  annotations:
+    external-dns.alpha.kubernetes.io/hostname: t3code.invalid
+    external-dns.alpha.kubernetes.io/target: "192.168.10.20"
+    external-dns.alpha.kubernetes.io/cloudflare-proxied: "false"
+    external-dns.alpha.kubernetes.io/ttl: "120"
+    kubernetes.io/ingress.class: traefik-external
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(`t3code.invalid`)
+      kind: Rule
+      middlewares:
+        - name: whitelist-auth
+          namespace: traefik
+      services:
+        - name: t3code
+          port: 3773
+  tls:
+    # The *.lab.apj.dev certificate, copied into the namespace by reflector (homelab-gitops #1258).
+    secretName: lab-apj-dev-tls

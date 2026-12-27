@@ -1,0 +1,41 @@
+# T3 Code's part of the pod (strategic merge patch on ../../base's StatefulSet).
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: agentbox
+spec:
+  template:
+    spec:
+      containers:
+        - name: agentbox
+          ports:
+            - name: t3code
+              containerPort: 3773
+              protocol: TCP
+          env:
+            - name: AGENTBOX_T3CODE
+              value: "on"
+            # The one address it listens on. Not POD_IP, which is what turns on tetherd's own
+            # proxy listener (entrypoint.sh start_tetherd).
+            - name: AGENTBOX_T3CODE_ADDR
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: AGENTBOX_T3CODE_URL
+              value: https://t3code.invalid
+          volumeMounts:
+            # subPath: single files in a directory of the image's root, not a mounted directory.
+            - name: t3code-policy
+              mountPath: /etc/t3code/policy.json
+              subPath: policy.json
+              readOnly: true
+            - name: t3code-policy
+              mountPath: /etc/t3code/claude-settings.json
+              subPath: claude-settings.json
+              readOnly: true
+      volumes:
+        # Not optional: without the limits the pod must not start with T3 Code on.
+        - name: t3code-policy
+          configMap:
+            name: t3code-policy
+            defaultMode: 0444

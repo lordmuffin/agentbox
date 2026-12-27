@@ -57,6 +57,11 @@
 #      /var/cache/agentbox is over AGENTBOX_CACHE_MAX_GB, its oldest Go build entries go, and
 #      only when that is not enough all of npm, then all Go modules.
 #      One line, "agentbox: cache: ...", only when there was something to do or to refuse.
+#   2e. T3 Code (README §T3 Code), only with AGENTBOX_T3CODE=on: /opt/t3code/t3 on
+#      AGENTBOX_T3CODE_ADDR, port 3773, under the machine-wide policy /etc/t3code/policy.json,
+#      without which it is not started. A supervisor restarts it if it exits. Every line is
+#      "agentbox: t3code ..."; T3 Code's own output, which holds a pairing link, goes to a 0600
+#      file on the home volume and never here. Never stops the harness.
 #   3. No herdr Mobile Relay (docs/agentbox.md §Decisions, relay-in-pod: no).
 #   4. For each plan resume.py selects, newest first: get a pane in its worktree's
 #      workspace, `herdr agent start` the agent there (herd -R never starts one), then
@@ -69,7 +74,7 @@
 #      "agentbox: resume failed <branch>: <why>" and that plan is not retried.
 #   5. SIGTERM/SIGINT: ^C each herd this script started (so no gate runs against
 #      an interrupted agent and burns the fix-up turn), Esc every plan's agent,
-#      stop sshd and LifeOS, stop tetherd (it denies pending approvals), `herdr server stop` (a clean
+#      stop sshd, T3 Code and LifeOS, stop tetherd (it denies pending approvals), `herdr server stop` (a clean
 #      stop keeps the workspaces for next time), wait up to
 #      AGENTBOX_STOP_TIMEOUT seconds, then kill what is left.
 #   6. Otherwise wait on the herdr server, so the container lives as long as it does.
@@ -223,6 +228,10 @@
 #                             ~/.claude/settings.json permissions.allow. No merge happens without
 #                             a tap until the box has a policy (deploy/README.md §Merging its own
 #                             pull requests).
+#   AGENTBOX_T3CODE           on: run T3 Code (default off). Any other value is off.
+#   AGENTBOX_T3CODE_ADDR      the one address it listens on: the pod's, from the downward API.
+#                             Not named POD_IP: that one is tetherd's proxy listener's.
+#   AGENTBOX_T3CODE_URL       the https address devices use, for agentbox-t3-pair
 #   TETHER_ARENA, TETHER_ARENA_REPO  the multi-agent arena (tether docs/arena.md; unset: off).
 #                             The repo defaults to git/arena-scratch under $HOME and is created
 #                             with one empty commit if missing. The other TETHER_ARENA_* pass through.
@@ -270,6 +279,13 @@ AGENTBOX_LIFEOS_INSTALL=${AGENTBOX_LIFEOS_INSTALL:-on}
 AGENTBOX_LIFEOS_INSTALL_TIMEOUT=${AGENTBOX_LIFEOS_INSTALL_TIMEOUT:-300}
 AGENTBOX_LIFEOS_PAYLOAD=${AGENTBOX_LIFEOS_PAYLOAD:-/opt/lifeos}
 AGENTBOX_LIFEOS_STATE=${AGENTBOX_LIFEOS_STATE:-$HOME/.local/state/agentbox/lifeos-install}
+AGENTBOX_T3CODE=${AGENTBOX_T3CODE:-off}
+AGENTBOX_T3CODE_BIN=${AGENTBOX_T3CODE_BIN:-/opt/t3code/t3}
+AGENTBOX_T3CODE_POLICY=${AGENTBOX_T3CODE_POLICY:-/etc/t3code/policy.json}
+AGENTBOX_T3CODE_PORT=${AGENTBOX_T3CODE_PORT:-3773}
+AGENTBOX_T3CODE_PAUSE=${AGENTBOX_T3CODE_PAUSE:-10}
+AGENTBOX_T3CODE_STOP=${AGENTBOX_T3CODE_STOP:-20}
+AGENTBOX_T3CODE_LOG_MAX=${AGENTBOX_T3CODE_LOG_MAX:-1048576}
 export TETHER_PROXY_CLIENT_CA=${TETHER_PROXY_CLIENT_CA:-/run/secrets/agentbox/tetherd-server/ca.crt}
 # Home Assistant is gone (tether #48); tetherd only warns about these, so drop them.
 unset TETHER_HA_URL TETHER_HA_TOKEN_FILE TETHER_HA_NOTIFY_SERVICE TETHER_HA_CHANNEL
@@ -287,7 +303,8 @@ export AGENTBOX_HERDR_SESSION AGENTBOX_MAX_LIVE_AGENTS AGENTBOX_PRUNE_MANIFEST
 # background subshell (so SIGTERM is handled at once, not after a 90 s agent start).
 HERD_PANES=$AGENTBOX_RUNTIME_DIR/herd-panes
 
-herdr_pid="" tetherd_pid="" sshd_sup_pid="" cache_trim_pid="" lifeos_install_pid="" lifeos_pid="" netbird_pid="" nb_key="" tail_pid="" resume_pid="" stopping=0
+herdr_pid="" tetherd_pid="" sshd_sup_pid="" t3code_sup_pid="" cache_trim_pid="" lifeos_install_pid="" lifeos_pid="" netbird_pid="" nb_key="" tail_pid="" resume_pid="" stopping=0
+pane_env=()
 
 log() { printf 'agentbox: %s\n' "$*"; }
 
@@ -1495,6 +1512,113 @@ PY
   cache_trim_pid=$!
 }
 
+# --- 2e. t3code ----------------------------------------------------------------------
+# T3 Code reads its policy from this one path and runs with NO limits when the file is not there,
+# so the check here is what keeps a box without the mount from running it wide open.
+t3code_policy_ok() {
+  # One JSON value, and the answer itself: for an empty file jq 1.6 prints nothing and ends with 0.
+  [[ $(jq -s 'length == 1 and (.[0] | .schemaVersion == 1 and .limits.connect == false
+              and (.limits.maxRuntimeMode | IN("approval-required", "auto-accept-edits", "auto")))' \
+         "$AGENTBOX_T3CODE_POLICY" 2>/dev/null) == true ]]
+}
+
+t3code_port_taken() {  # someone answers on the port, on the pod's address or on loopback
+  local a
+  for a in "$AGENTBOX_T3CODE_ADDR" 127.0.0.1; do
+    # shellcheck disable=SC2016  # the $ are the inner bash's
+    if timeout 2 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$a" "$AGENTBOX_T3CODE_PORT" 2>/dev/null; then return 0; fi
+  done
+  return 1
+}
+
+# Agents can write in T3 Code's folder. A pipe there would hold up whoever opens it, and a link could
+# lead T3 Code's output, pairing link included, to the pod's log: only a plain file will do.
+t3code_plain() {  # <file>: make it if there is nothing; false for a link, a pipe or a folder
+  [[ ! -L $1 ]] && { [[ -e $1 ]] || (umask 077 && set -C && : >"$1"); } && [[ -f $1 ]]
+}
+
+t3code_output() {  # <file>: stdin into a 0600 file, kept to two files of AGENTBOX_T3CODE_LOG_MAX bytes
+  local file=$1 line size fd="" LC_ALL=C
+  umask 077
+  # Kept open: written by name, a link put there later would be followed.
+  t3code_log() { t3code_plain "$file" && exec {fd}>>"$file"; }
+  t3code_log 2>/dev/null || { fd=""; log "t3code: cannot write its log; its output is dropped"; }
+  size=$(stat -c %s "$file" 2>/dev/null) || size=0
+  # -n: a line without an end can't fill the memory. A full disk loses lines, never T3 Code.
+  while IFS= read -r -n 8192 line || [[ -n $line ]]; do
+    [[ -n $fd ]] || continue
+    if ((size > AGENTBOX_T3CODE_LOG_MAX)); then
+      exec {fd}>&-
+      mv -fT "$file" "$file.1" || rm -f "$file" || true
+      t3code_log || { fd=""; continue; }
+      size=0
+    fi
+    printf '%s\n' "$line" >&"$fd" || true
+    size=$((size + ${#line} + 1))
+  done 2>/dev/null
+}
+
+supervise_t3code() {  # <data dir>: run T3 Code in the foreground; restart it when it exits
+  local dir=$1 pid="" rc i began version pause=$AGENTBOX_T3CODE_PAUSE
+  trap 'if [[ -n $pid ]]; then
+          kill -TERM "$pid" 2>/dev/null || true
+          for ((i = 0; i < AGENTBOX_T3CODE_STOP * 10; i++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+          kill -KILL "$pid" 2>/dev/null || true
+          { wait "$pid" || true; } 2>/dev/null  # collect it, or it stays as a zombie
+          log "t3code stopped"
+        fi; exit 0' TERM
+  version=$(timeout 20 "$AGENTBOX_T3CODE_BIN" --version 2>/dev/null </dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.-]*' | head -n1) || version=unknown
+  # What herdr's panes have, not what start_tetherd added for tetherd alone; and no terminal's
+  # name, or Tether ties T3 Code's threads to a pane they are not in.
+  local -a environment=("${pane_env[@]}")
+  if ((${#environment[@]} == 0)); then mapfile -d '' -t environment < <(env -0); fi
+  while :; do
+    began=$SECONDS
+    # Not a pipe: $! has to be T3 Code's own pid. Its output holds a pairing link, so never here.
+    env -i "${environment[@]}" env -u HERDR_PANE_ID -u TMUX_PANE -u TMUX -u HC_TERMINAL_ID \
+      T3CODE_HOME="$dir" T3CODE_TELEMETRY_ENABLED=false T3CODE_NO_BROWSER=true \
+      "$AGENTBOX_T3CODE_BIN" serve --host "$AGENTBOX_T3CODE_ADDR" --port "$AGENTBOX_T3CODE_PORT" \
+      </dev/null > >(t3code_output "$dir/server.log") 2>&1 &
+    pid=$!
+    log "t3code started (pid $pid, version $version)"
+    rc=0
+    # bash itself reports a killed job on stderr, command and all: not in the pod's log.
+    { wait "$pid" || rc=$?; } 2>/dev/null
+    pid=""
+    # Ran for ten minutes: a crash, not a start that keeps failing.
+    if ((SECONDS - began > 600)); then pause=$AGENTBOX_T3CODE_PAUSE; fi
+    log "t3code exited ($rc); restarting in ${pause}s"
+    sleep "$pause" &
+    wait $! || true
+    pause=$((pause * 2 > 300 ? 300 : pause * 2))
+  done
+}
+
+start_t3code() {
+  if [[ $AGENTBOX_T3CODE != on ]]; then log "t3code off (AGENTBOX_T3CODE is not on)"; return 0; fi
+  local dir=$HOME/.t3code-server
+  if [[ ! ${AGENTBOX_T3CODE_ADDR:-} =~ ^[0-9]+(\.[0-9]+){3}$ || $AGENTBOX_T3CODE_ADDR == 0.0.0.0 ]]; then
+    log "t3code not started: AGENTBOX_T3CODE_ADDR is not one IPv4 address"; return 0
+  fi
+  if [[ ! -x $AGENTBOX_T3CODE_BIN ]]; then log "t3code not started: no $AGENTBOX_T3CODE_BIN"; return 0; fi
+  if ! t3code_policy_ok; then
+    log "t3code not started: $AGENTBOX_T3CODE_POLICY is missing or does not turn full access and T3 Connect off"
+    return 0
+  fi
+  if t3code_port_taken; then
+    log "t3code not started: port $AGENTBOX_T3CODE_PORT is taken"; return 0
+  fi
+  if ! { (umask 077 && mkdir -p "$dir") && chmod 700 "$dir" && [[ -w $dir ]]; } 2>/dev/null; then
+    log "t3code not started: cannot write $dir"; return 0
+  fi
+  if ! { t3code_plain "$dir/server.log" && chmod 600 "$dir/server.log"; } 2>/dev/null; then
+    log "t3code not started: $dir/server.log is not a plain file"; return 0
+  fi
+  # The subshell must not run shutdown() on a signal: supervise_t3code sets its own trap.
+  ( trap - TERM INT; supervise_t3code "$dir" ) &
+  t3code_sup_pid=$!
+}
+
 # --- 5. shutdown ---------------------------------------------------------------------
 shutdown() {  # [exit code]
   local code=${1:-0}
@@ -1522,12 +1646,14 @@ shutdown() {  # [exit code]
   # sshd first: a herdr client on the PC then sees a closed connection, not a
   # server going away under it. Open sessions end with the herdr server below.
   if [[ -n $sshd_sup_pid ]]; then kill -TERM "$sshd_sup_pid" 2>/dev/null || true; fi
+  # Before tetherd, so an agent's last hook call still gets an answer.
+  if [[ -n $t3code_sup_pid ]]; then kill -TERM "$t3code_sup_pid" 2>/dev/null || true; fi
   if [[ -n $lifeos_pid ]]; then kill -TERM "$lifeos_pid" 2>/dev/null || true; fi
   if [[ -n $netbird_pid ]]; then kill -TERM "$netbird_pid" 2>/dev/null || true; fi
   if [[ -n $tetherd_pid ]]; then kill -TERM "$tetherd_pid" 2>/dev/null || true; fi
   if [[ -n $herdr_pid ]]; then herdr server stop >/dev/null 2>&1 || kill -TERM "$herdr_pid" 2>/dev/null || true; fi
 
-  for p in $sshd_sup_pid $lifeos_pid $netbird_pid $tetherd_pid $herdr_pid; do
+  for p in $sshd_sup_pid $t3code_sup_pid $lifeos_pid $netbird_pid $tetherd_pid $herdr_pid; do
     while kill -0 "$p" 2>/dev/null && ((SECONDS < deadline)); do sleep 1; done
     if kill -0 "$p" 2>/dev/null; then log "shutdown: pid $p still running, killing it"; kill -KILL "$p" 2>/dev/null || true; fi
   done
@@ -1556,10 +1682,12 @@ main() {
   setup_forgejo_cli || true
   setup_browser_mcp || true
   setup_netbird || true
+  mapfile -d '' -t pane_env < <(env -0) || true  # what herdr's panes have; start_tetherd exports more
   start_tetherd
   setup_forgejo_mcp || true
   start_sshd
   start_lifeos
+  start_t3code || true
   start_cache_trim /var/cache/agentbox || true
   log "herdr Mobile Relay: not run in the pod (docs/agentbox.md, relay-in-pod)"
   : >"$HERD_PANES"

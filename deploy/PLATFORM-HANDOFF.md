@@ -493,7 +493,7 @@ name, operator tenant). The pod says `TETHER_SATELLITE_NAME=agentbox-pc`; the tw
 
 ### The factory's webhook
 
-It goes to no box: the ticket-to-merge factory is off in both (`deploy/README.md` §The factory). A box has no
+It goes to no box: the ticket-to-merge factory is off in both (`deploy/README.md` §The factory). A box has no webhook
 listener, webhook secret, classifier key or forge token, and answers no webhook.
 
 `agentbox-pc` had the factory on until the first release after 2026-12-24. After that release nothing on the
@@ -501,6 +501,14 @@ platform needs to know `agentbox-pc` for the webhook: Secret `tetherd-server-tls
 namespace any more, and Flux prunes Service `agentbox`, policy `agentbox-ingress` and the items
 `agentbox-tether-ingress`, `litellm-proxy-key` and `agentbox-tsf-forge-token` from it. The 1Password items stay.
 A Forgejo webhook or a route that still points at that box gets no answer, and can go.
+
+### T3 Code
+
+`agentbox-pc` serves T3 Code at `https://t3-pc.lab.apj.dev` (`deploy/k8s/components/t3code`, README §T3 Code). From
+the platform it uses Secret `lab-apj-dev-tls`, copied into the namespace by reflector (homelab-gitops #1258),
+middleware `whitelist-auth` in namespace `traefik` (Traefik's `allowCrossNamespace`), the label
+`app.kubernetes.io/name: traefik` on Traefik's pods, and external-dns, which makes the DNS record from the
+route's annotations.
 
 ### What the node must know
 
