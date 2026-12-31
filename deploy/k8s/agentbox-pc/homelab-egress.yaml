@@ -1,0 +1,17 @@
+# The whole homelab, in this box only (Andrew's choice): every address of the home network and every
+# pod of the cluster, on every port. Policies add up, so this widens agentbox-egress and default-deny.
+# A LoadBalancer VIP or ClusterIP is a pod address by the time the rule is matched, hence 10.0.0.0/8.
+# What still holds an agent back is the far side: its own sign-in, firewall or ingress policy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agentbox-homelab-egress
+spec:
+  podSelector:
+    matchLabels:
+      app: agentbox
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock: {cidr: 192.168.0.0/16}
+        - ipBlock: {cidr: 10.0.0.0/8}
