@@ -1924,6 +1924,7 @@ class PcInstance(unittest.TestCase):
         c["env"] = [e for e in c["env"] if e["name"] != "TETHER_SATELLITE_NAME"] + [
             {"name": "TETHER_SATELLITE_NAME", "value": "agentbox-pc"}, {"name": "AGENTBOX_CACHE_MAX_GB", "value": "15"}]
         got = keyed(without_t3code(self.objs))
+        del got["NetworkPolicy", "agentbox-homelab-egress"]  # test_reaches_the_whole_homelab
         self.assertEqual(set(got), set(want))
         for key in want:
             self.assertEqual(by_name(got[key]), by_name(want[key]), key)
@@ -1989,12 +1990,22 @@ class PcInstance(unittest.TestCase):
         rest = without_t3code(self.objs)
         pc, hub = ({p["metadata"]["name"]: p["spec"] for p in by_kind(objs, "NetworkPolicy")}
                    for objs in (rest, self.hub))
+        del pc["agentbox-homelab-egress"]  # test_reaches_the_whole_homelab
         self.assertEqual(pc, hub)
         self.assertIn("104.16.0.0/13", yaml.safe_dump(pc["agentbox-egress"]))  # npm, for the LifeOS install
         kinds = {o["kind"] for o in rest}
         self.assertFalse(kinds & {"Service", "Ingress", "IngressRoute", "PrometheusRule", "ServiceAccount", "Role",
                                   "RoleBinding"})
         self.assertNotIn("ports", statefulset(rest)["spec"]["template"]["spec"]["containers"][0])
+
+    def test_reaches_the_whole_homelab(self):
+        # The LAN and the cluster's pods (a LoadBalancer VIP is one after DNAT), on every port.
+        (policy,) = [p for p in by_kind(self.objs, "NetworkPolicy") if p["metadata"]["name"] == "agentbox-homelab-egress"]
+        self.assertEqual(policy["spec"], {
+            "podSelector": {"matchLabels": {"app": "agentbox"}},
+            "policyTypes": ["Egress"],
+            "egress": [{"to": [{"ipBlock": {"cidr": "192.168.0.0/16"}}, {"ipBlock": {"cidr": "10.0.0.0/8"}}]}],
+        })
 
     # -- the others and the docs ------------------------------------------------------------------------
     def test_no_other_overlay_knows_about_it(self):

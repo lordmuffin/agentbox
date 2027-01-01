@@ -191,7 +191,7 @@ channel, so it takes each release when agentbox-hub does. It does not exist unti
 stub is unsuspended (`PLATFORM-HANDOFF.md` §PC instance).
 
 It is the same machine as agentbox-hub: everything §Hub instance says about what a satellite keeps
-and drops, its egress and its saved builds holds here, and a test fails on any difference but these:
+and drops, its egress (plus the homelab, below) and its saved builds holds here, and a test fails on any difference but these:
 
 | | agentbox-hub | agentbox-pc |
 |---|---|---|
@@ -200,6 +200,7 @@ and drops, its egress and its saved builds holds here, and a test fails on any d
 | Home, saved builds | 40Gi, 20Gi | 20Gi, 15Gi (`AGENTBOX_CACHE_MAX_GB=15`): the disk is shared with games |
 | Name at the hub | `agentbox-hub` | `agentbox-pc`, in the hub's own `TETHER_SATELLITES` |
 | T3 Code (README §T3 Code) | off; nothing listens | on, at `https://t3-pc.lab.apj.dev`: Traefik's pods reach port 3773, nothing else gets in |
+| Egress to the homelab | none; only the named Traefik, Forgejo and Loki pods | all of `192.168.0.0/16` and `10.0.0.0/8`, every port (`homelab-egress.yaml`) |
 | LifeOS personal files | Andrew's, owned and backed up there | LifeOS's blank ones; nothing about Andrew's is in this overlay |
 
 **While Andrew plays.** The pod tolerates no `gaming` taint: a running pod is not evicted, but one

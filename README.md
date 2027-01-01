@@ -535,9 +535,9 @@ follow threads here, and an agent client can use `https://t3-pc.lab.apj.dev/mcp`
 above (the part after `token=`) and end after 30 days. Either way a thread here gets Auto at most: one that asked
 for full access was given Auto. `linkedEnvironments` is left out of the policy because `false` refuses links in both
 directions. What holds back a link from this box to another machine is therefore: the other machine's pairing code,
-which only its owner can make; the rules above; and the box's egress, only in part. The egress has no way to the
-home network, but it does reach Traefik and Cloudflare, so a machine with an address there can be reached. Do not give
-this box a pairing code of another machine.
+which only its owner can make; and the rules above. agentbox-pc's egress is open to the whole homelab
+(`deploy/README.md` §PC instance), so the network does not hold it back: every device and service at home, T3 Code on
+the gaming PC included, can be reached from it. Do not give this box a pairing code of another machine.
 
 The route passes every path of its one host. What each use was seen to need (0.1.18), for a route that passes less:
 
